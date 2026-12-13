@@ -231,6 +231,7 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
         lines += compared(name, over(config.base, model, config.tasks), over(variant, model, config.tasks))
         for task in config.tasks:
             lines += compared(f"{name} {task}", over(config.base, model, [task]), over(variant, model, [task]))
+        lines.append(compare_table(config, grouped, variant, model))
     references = [harness for harness in config.harnesses if harness not in variants]
     for model in config.models:
         made = [r for task in config.tasks for harness in references for r in grouped[task, harness, model]]
@@ -277,6 +278,29 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
             name = macro(variant, short(model))
             lines += spread(config, grouped, variant, model, fewest(variant, [model]), (f"{name}Base", f"{name}Variant"), f"SpreadTable{name}")
     return "\n".join(lines) + "\n"
+
+
+def compare_table(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]], variant: str, model: str) -> str:
+    """\\CompareTable<Variant><Model>: per task and over all the tasks, the base's and the variant's runs right, mean input
+    tokens and model calls per run, and the variant's change in each and in cost per run."""
+    rows = []
+    for label, tasks in [*((tex(task), [task]) for task in config.tasks), ("All tasks", config.tasks)]:
+        b = stats([r for task in tasks for r in grouped[task, config.base, model]])
+        v = stats([r for task in tasks for r in grouped[task, variant, model]])
+        rows.append(
+            ("\\midrule " if label == "All tasks" else "")
+            + f"{label} & {b['right']}/{b['runs']} & {v['right']}/{v['runs']} & {b['input']:,.0f} & {v['input']:,.0f} & {change(b['input'], v['input'])} & "
+            f"{b['model_calls']:.1f} & {v['model_calls']:.1f} & {change(b['model_calls'], v['model_calls'])} & {change(b['cost'] / b['runs'], v['cost'] / v['runs'])} \\\\"
+        )
+    table = [
+        "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{3.5pt}",
+        "\\begin{tabular}{lrrrrrrrrr}\\toprule",
+        " & \\multicolumn{2}{c}{Runs right} & \\multicolumn{3}{c}{Input tokens per run} & \\multicolumn{3}{c}{Model calls per run} & Cost per run \\\\",
+        f"Task & \\texttt{{{tex(config.base)}}} & variant & \\texttt{{{tex(config.base)}}} & variant & change (\\%) & \\texttt{{{tex(config.base)}}} & variant & change (\\%) & change (\\%) \\\\\\midrule",
+        *rows,
+        "\\bottomrule\\end{tabular}\\end{center}",
+    ]
+    return f"\\newcommand{{\\{macro('CompareTable', variant, short(model))}}}{{" + "\n".join(table) + "}"
 
 
 def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]], variant: str, model: str, repeats_made: int, names: tuple[str, str], table_name: str) -> list[str]:

@@ -412,8 +412,9 @@ def census(tasks: list[str], pairs: list[tuple[str, str]], grouped: dict) -> Non
     output's characters, the runs with any reducible repeat, the mean input tokens, and what a cache that answered every
     reducible repeat with a pointer could at most have saved, as a share of input: each reducible output, at about 4
     characters a token, once for every model call from the one after it to the run's last (e.g.
-    \\CensusClaudeGeminiThreeOneFlashLiteReducible); and \\CensusTable."""
-    lines, rows = [], []
+    \\CensusClaudeGeminiThreeOneFlashLiteReducible); \\CensusTable; and the largest of those shares, with its harness
+    and model (\\CensusBoundMax, \\CensusBoundMaxHarness, \\CensusBoundMaxModel)."""
+    lines, rows, bound_of = [], [], {}
     for harness, model in pairs:
         runs, inputs, bound = [], [], 0.0
         for task in tasks:
@@ -439,6 +440,7 @@ def census(tasks: list[str], pairs: list[tuple[str, str]], grouped: dict) -> Non
             "Bound": f"{100 * bound / sum(inputs):.2f}" if inputs and sum(inputs) else "--",
         }
         lines += [f"\\newcommand{{\\{macro('Census', harness, short, key)}}}{{{value}}}" for key, value in values.items()]
+        bound_of[harness, model] = values["Bound"]
         rows.append(
             f"\\texttt{{{tex(harness)}}} & {tex(short)} & {values['Runs']} & {values['Calls']} & {values['Repeats']} & {values['Reducible']} & "
             f"{values['RunsReducible']} & {values['ReducibleChars']} & {values['Input']} & {values['Bound']} \\\\"
@@ -452,4 +454,12 @@ def census(tasks: list[str], pairs: list[tuple[str, str]], grouped: dict) -> Non
         "\\bottomrule\\end{tabular}\\end{center}",
     ]
     lines.append("\\newcommand{\\CensusTable}{" + "\n".join(table) + "}")
+    bounds = [(float(value), name) for name, value in bound_of.items() if value != "--"]
+    if bounds:
+        top, (harness, model) = max(bounds)
+        lines += [
+            f"\\newcommand{{\\CensusBoundMax}}{{{top:.2f}}}",
+            f"\\newcommand{{\\CensusBoundMaxHarness}}{{{tex(harness)}}}",
+            f"\\newcommand{{\\CensusBoundMaxModel}}{{{tex(model.split('/')[-1])}}}",
+        ]
     (HERE / "census.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")

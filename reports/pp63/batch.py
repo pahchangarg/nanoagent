@@ -9,7 +9,11 @@ model the variant ran on (macro names as \\Batch<Harness><Model><Key>, e.g. \\Ba
   * ReadCalls, Files, CachedNotes, Blocks and SavedChars, per run, from the logs (the variant only);
   * FirstBatch, the percent of runs whose first tool call was one read of the working directory (".", or its path) and
     FirstSkill, of those whose first tool call read the skill's SKILL.md (with the variant's read or with pi's own);
-  * per run, the calls of each tool (Read, Bash, Write, Edit, and McpToolcacheRead), from the transcripts.
+  * per run, the calls of each tool (Read, Bash, Write, Edit, and McpToolcacheRead), from the transcripts;
+  * SetupChars, the characters of the setup sent with every model call: the system prompt as the harness sent it and
+    the tool definitions, from the transcript's first entries;
+  * ToolTurns and ReadTurns, per run, the model calls that made tool calls and those whose tool calls only read: a read
+    tool, or a command that runs no program and writes nothing (ls, cat, head, find, wc, echo, grep and the like).
 """
 
 import json
@@ -21,7 +25,22 @@ import repeats
 
 HERE = Path(__file__).resolve().parent
 TOOLS = ["read", "bash", "write", "edit", "mcp__toolcache__read"]
+# A command that runs a program or writes: what makes a turn more than reading.
+COMPUTES = re.compile(r"python|node|perl|ruby|awk|\bjq\b|\bbc\b|<<|>|\bsed\s+-i|\btee\b")
 WORKSPACE = re.compile(r"Current working directory: (\S+)")
+
+
+def setup_chars(folder: Path) -> int | None:
+    """The characters of the system prompt the harness sent (its own version if it changed the benchmark's) and of the
+    tool definitions, as the transcript's setup entries hold them; None when it holds no tool definitions."""
+    entries = json.loads((folder / "transcript.json").read_text(encoding="utf-8"))["entries"]
+    first = {}
+    for entry in entries:
+        if entry["type"] in ("system_prompt", "system_prompt_modified_by_harness", "tool_definitions") and entry["type"] not in first:
+            first[entry["type"]] = entry["content"] if isinstance(entry["content"], str) else json.dumps(entry["content"])
+    if "tool_definitions" not in first:
+        return None
+    return len(first.get("system_prompt_modified_by_harness", first.get("system_prompt", ""))) + len(first["tool_definitions"])
 
 
 def first_call(folder: Path) -> tuple[str | None, dict, str | None]:
@@ -53,6 +72,19 @@ def paths_of(arguments: dict) -> list[str]:
     return [str(path) for path in paths] if isinstance(paths, list) else []
 
 
+def turns(calls: list[dict]) -> tuple[int, int]:
+    """The model calls that made tool calls, and those whose tool calls only read."""
+    by_turn: dict[int, list[dict]] = {}
+    for call in calls:
+        by_turn.setdefault(call["model_call"] if call["model_call"] is not None else -len(by_turn) - 1, []).append(call)
+
+    def reads(call: dict) -> bool:
+        what = repeats.kind(call["name"])
+        return what == "read" or (what == "run" and COMPUTES.search(repeats.command_of(call["arguments"]) or "") is None)
+
+    return len(by_turn), sum(all(reads(call) for call in made) for made in by_turn.values())
+
+
 def run_summary(result: dict) -> dict:
     """One run's counts: its tool calls by name, how its first call read, and its server's log, if any."""
     folder = Path(result["_folder"])
@@ -67,7 +99,9 @@ def run_summary(result: dict) -> dict:
         "first_batch": any(path in whole for path in paths),
         "first_skill": skill,
         "log": log is not None,
+        "setup": setup_chars(folder),
     }
+    found["tool_turns"], found["read_turns"] = turns(calls)
     for key in ("files", "cached", "blocks", "saved"):
         found[key] = sum(record.get(key, 0) for record in log or [])
     found["read_calls"] = len(log or [])
@@ -86,6 +120,9 @@ def write(tasks: list[str], base: str, variant: str, models: list[str], grouped:
                 "Logs": str(len(logged)),
                 "FirstBatch": repeats.percent(sum(r["first_batch"] for r in runs), len(runs)),
                 "FirstSkill": repeats.percent(sum(r["first_skill"] for r in runs), len(runs)),
+                "SetupChars": f"{mean(sized):,.0f}" if (sized := [r["setup"] for r in runs if r["setup"] is not None]) else "--",
+                "ToolTurns": f"{mean(r['tool_turns'] for r in runs):.2f}" if runs else "--",
+                "ReadTurns": f"{mean(r['read_turns'] for r in runs):.2f}" if runs else "--",
             }
             if harness == variant:
                 values |= {
