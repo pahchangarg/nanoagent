@@ -1,35 +1,56 @@
 """toolcache: an MCP server that skips repeated tool calls soundly. Standard library only.
 
 Two tools, read (a file) and run (a shell command that only reads or computes), each answering in full the first
-time. A later call with the same arguments answers "[cached]" and the earlier call's number instead, when nothing it
-depends on has changed since: a read depends on its file, a run on every file under the workspace.
+time. A later call that repeats an earlier one answers "[cached]" and the earlier call's number instead, when nothing
+it depends on has changed since: a read depends on its file, a run on every file under the workspace.
+
+Repeats. A call repeats an earlier one when their keys are equal, exactly (the same arguments) or after a
+normalization that never changes what the call does: a read's path resolved against the workspace and its default
+offset and limit made explicit; a run's command with each run of unquoted spaces and tabs made one space and each line
+trimmed (left as it is when it holds a comment, a backquote, a here-document, a $'...' string or a ${...} expansion,
+where spacing can be data). A near repeat, a call whose 64-bit SimHash over its tokens and character trigrams is within
+NEAR_BITS bits of an earlier call's, is found by locality-sensitive hashing (21 bands of 3 bits: any pair within 20 bits
+shares a band) and only logged with whether its output equals the earlier one's: it is never answered from the cache,
+since a near repeat's output can differ, and the log measures how often it does.
 
 Invalidation. Before every call the server takes a snapshot of the workspace, each regular file's (size, mtime_ns,
 inode), and compares it with the last one; for every file whose entry differs, appeared or vanished it inserts
 (path, epoch) into a Bloom filter of writes (2048 bits, 4 hashes) and starts a new epoch. A read entry is valid while
-its path was not written in any epoch since it was made, which the Bloom filter answers with no false negatives: a
-false positive only costs a miss. Files that change within one mtime tick at an unchanged size are caught by also
-hashing every file a read entry depends on before answering from the cache. A run entry is valid only while no file
-at all changed since (epoch unchanged). So a cached answer is always one a fresh call would give, as long as the
-command is deterministic in the workspace's files, which the system prompt asks the model to keep to.
+its path was not written in any epoch since it was made, which the Bloom filter answers with no false negatives (a
+false positive only costs a miss), and while the file's SHA-256 still matches, which also catches a change within one
+mtime tick at an unchanged size. A run entry is valid only while no file at all changed since (epoch unchanged), and a
+command that changed files is never answered from the cache. So a cached answer is one a fresh call would give, as long
+as the command is deterministic in the workspace's files, which the system prompt asks the model to keep to.
+
+Audit. Right after answering from the cache, the server runs the call again, unless a file changed meanwhile, and
+compares the output's SHA-256 with the cached one's: a difference is a false serve. The agent never sees the audit.
+
+Log. Every call is kept in memory: its tool, its bucket (first, exact, normalized, near), the earlier call it repeats
+or is near to and at how many bits, whether it was answered from the cache, whether its output equals the earlier
+call's, the audit's result, and its sizes and times (no arguments, no outputs). When the client closes the server
+(stdin ends, or SIGTERM), it writes them to .toolcache_log.jsonl in the workspace, which the run keeps. Writing only
+at the end keeps the log out of what the agent can observe, so it cannot make a cached answer stale.
 
 MCP over stdio is JSON-RPC 2.0, one message per line; the server answers initialize, tools/list, tools/call and
-ping, and ignores notifications. Every call is logged, with whether it hit, to toolcache_log.jsonl in the run's temp
-folder, for the report's analysis.
+ping, and ignores notifications.
 """
 
 import hashlib
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 ROOT = os.getcwd()
+LOG = os.path.join(ROOT, ".toolcache_log.jsonl")
 MAX_OUTPUT = 60_000
 TIMEOUT = 120
-LOG = os.path.join(tempfile.gettempdir(), "toolcache_log.jsonl")
+SKIP = {".git", "__pycache__", "node_modules", ".venv"}
+BANDS, BAND_BITS = 21, 3  # LSH over the 64-bit SimHash: any two within BANDS - 1 bits share a band
+NEAR_BITS = 20
 TOOLS = [
     {
         "name": "read",
@@ -71,10 +92,82 @@ class Bloom:
         return all(self.array[bit // 8] >> (bit % 8) & 1 for bit in self._positions(item))
 
 
+def normal_command(command):
+    """The command as bash reads it, with each run of unquoted spaces and tabs made one space and each line trimmed;
+    as it is when it holds a construct where spacing can be data or quotes do not pair as tracked here."""
+    if any(mark in command for mark in ("#", "`", "<<", "$'", "${")):
+        return command
+    out, quote, i = [], None, 0
+    while i < len(command):
+        char = command[i]
+        if quote == "'":
+            out.append(char)
+            quote = None if char == "'" else quote
+            i += 1
+        elif char == "\\" and i + 1 < len(command):
+            out.append(command[i:i + 2])
+            i += 2
+        elif quote == '"':
+            out.append(char)
+            quote = None if char == '"' else quote
+            i += 1
+        elif char in "'\"":
+            out.append(char)
+            quote = char
+            i += 1
+        elif char in " \t\n":
+            end = i
+            while end < len(command) and command[end] in " \t\n":
+                end += 1
+            out.append("\n" if "\n" in command[i:end] else " ")
+            i = end
+        else:
+            out.append(char)
+            i += 1
+    if quote:
+        return command
+    return "".join(out).strip()
+
+
+def read_span(arguments):
+    """A read's line span as read_file takes it: the first line (1-based) and the count, None for to the end."""
+    start = max(int(arguments.get("offset") or 1), 1)
+    limit = arguments.get("limit")
+    return start, int(limit) if limit else None
+
+
+def keys(name, arguments):
+    """The call's exact key (its arguments as given), its normalized key and the text its SimHash is taken over."""
+    if name == "read":
+        path = os.path.normpath(os.path.join(ROOT, str(arguments["path"])))
+        start, count = read_span(arguments)
+        exact = json.dumps(["read", arguments.get("path"), arguments.get("offset"), arguments.get("limit")])
+        return exact, json.dumps(["read", path, start, count]), f"read {os.path.relpath(path, ROOT)} {start} {count}"
+    command = str(arguments["command"])
+    normal = normal_command(command)
+    return json.dumps(["run", command]), json.dumps(["run", normal]), f"run {normal}"
+
+
+def simhash(text):
+    """A 64-bit SimHash over the text's tokens, pairs of adjacent tokens and character trigrams."""
+    tokens = re.findall(r"\w+|[^\w\s]", text)
+    flat = " ".join(text.split())
+    weights = [0] * 64
+    for feature in tokens + [f"{a} {b}" for a, b in zip(tokens, tokens[1:])] + [flat[i:i + 3] for i in range(max(1, len(flat) - 2))]:
+        value = int.from_bytes(hashlib.blake2b(feature.encode(), digest_size=8).digest(), "big")
+        for bit in range(64):
+            weights[bit] += 1 if value >> bit & 1 else -1
+    return sum(1 << bit for bit in range(64) if weights[bit] > 0)
+
+
+def bands(value):
+    return [(band, value >> (band * BAND_BITS) & ((1 << BAND_BITS) - 1)) for band in range(BANDS)]
+
+
 def snapshot():
     found = {}
     for folder, dirs, files in os.walk(ROOT):
-        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules", ".venv")]
+        dirs[:] = [d for d in dirs if d not in SKIP]
         for name in files:
             path = os.path.join(folder, name)
             try:
@@ -93,13 +186,18 @@ def digest(path):
         return None
 
 
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
 class Cache:
     def __init__(self):
         self.epoch, self.seen, self.writes = 0, snapshot(), Bloom()
-        self.entries, self.calls = {}, 0
+        self.entries, self.calls, self.exact_seen = {}, [], set()
+        self.lsh = {}  # (tool, band, value) -> numbers of earlier calls
 
     def observe(self):
-        """Record every file changed since the last call as written in a new epoch."""
+        """Record every file changed since the last look as written in a new epoch."""
         now = snapshot()
         changed = [path for path in now.keys() | self.seen.keys() if now.get(path) != self.seen.get(path)]
         if changed:
@@ -111,48 +209,100 @@ class Cache:
     def written_since(self, path, epoch):
         return any(f"{path}@{later}" in self.writes for later in range(epoch + 1, self.epoch + 1))
 
+    def near(self, name, value, key):
+        """The nearest earlier call of the same tool with another normalized key within NEAR_BITS bits, and its distance."""
+        best = None
+        for band in bands(value):
+            for number in self.lsh.get((name, *band), ()):
+                other = self.calls[number - 1]
+                if other["key"] == key:
+                    continue
+                bits = bin(other["simhash"] ^ value).count("1")
+                if bits <= NEAR_BITS and (best is None or (bits, -number) < (best[1], -best[0])):
+                    best = (number, bits)
+        return best
+
     def call(self, name, arguments):
-        self.calls += 1
+        """The call's answer, whether it failed, and its audit to run once the answer is sent (or None)."""
         self.observe()
-        number, started = self.calls, time.monotonic()
+        started = time.monotonic()
+        exact, key, text_for_hash = keys(name, arguments)
+        value = simhash(text_for_hash)
+        number = len(self.calls) + 1
+        record = {"call": number, "tool": name, "epoch": self.epoch}
+        entry = self.entries.get(key)
+        earlier = next((c for c in reversed(self.calls) if c["key"] == key), None)
+        if earlier is not None:
+            record.update(bucket="exact" if exact in self.exact_seen else "normalized", of=earlier["call"])
+        elif (found := self.near(name, value, key)) is not None:
+            record.update(bucket="near", of=found[0], bits=found[1])
+        else:
+            record["bucket"] = "first"
+        self.calls.append({"call": number, "key": key, "simhash": value, "out": None, "epoch": self.epoch, "record": record})
+        self.exact_seen.add(exact)
+        for band in bands(value):
+            self.lsh.setdefault((name, *band), []).append(number)
+
+        if entry is not None and self.valid(name, arguments, entry):
+            text = f"[cached] Unchanged: same result as toolcache call {entry['call']} above."
+            self.calls[-1]["out"] = entry["out"]
+            record.update(served=True, of=entry["call"], chars=len(text), chars_saved=entry["size"], seconds=round(time.monotonic() - started, 3))
+            seen = self.seen
+            return text, False, lambda: self.audit(record, name, arguments, entry, seen)
+
         if name == "read":
             path = os.path.normpath(os.path.join(ROOT, str(arguments["path"])))
-            key = json.dumps(["read", path, arguments.get("offset"), arguments.get("limit")])
-            entry = self.entries.get(key)
-            relative = os.path.relpath(path, ROOT)
-            if entry and not self.written_since(relative, entry["epoch"]) and digest(path) == entry["sha"]:
-                return self.hit(number, name, entry, started)
-            text, failed = read_file(path, arguments.get("offset"), arguments.get("limit"))
-            self.entries[key] = {"call": number, "epoch": self.epoch, "sha": digest(path), "size": len(text)}
+            text, failed = read_file(path, *read_span(arguments))
+            self.entries[key] = {"call": number, "epoch": self.epoch, "sha": digest(path), "out": sha(text), "size": len(text)}
         else:
-            command = str(arguments["command"])
-            key = json.dumps(["run", command])
-            entry = self.entries.get(key)
-            if entry and not arguments.get("fresh") and entry["epoch"] == self.epoch:
-                return self.hit(number, name, entry, started)
             before = self.epoch
-            text, failed = run_command(command)
+            text, failed = run_command(str(arguments["command"]))
             self.observe()  # files the command wrote invalidate every entry that depends on them
             if self.epoch == before:
-                self.entries[key] = {"call": number, "epoch": self.epoch, "size": len(text)}
+                self.entries[key] = {"call": number, "epoch": self.epoch, "out": sha(text), "size": len(text)}
             else:
                 self.entries.pop(key, None)  # a command that writes is never answered from the cache
-        log({"call": number, "tool": name, "hit": False, "chars": len(text), "seconds": round(time.monotonic() - started, 3)})
-        return text, failed
+                record["wrote"] = True
+        out = sha(text)
+        self.calls[-1]["out"] = out
+        if record["bucket"] != "first":
+            compared = self.calls[record["of"] - 1]
+            record["same_output"] = compared["out"] == out
+            record["files_changed_since"] = compared["epoch"] != record["epoch"]
+        if arguments.get("fresh"):
+            record["fresh"] = True
+        record.update(served=False, chars=len(text), seconds=round(time.monotonic() - started, 3))
+        return text, failed, None
 
-    def hit(self, number, name, entry, started):
-        log({"call": number, "tool": name, "hit": True, "of": entry["call"], "chars_saved": entry["size"], "seconds": round(time.monotonic() - started, 3)})
-        return f"[cached] Unchanged: same result as toolcache call {entry['call']} above.", False
+    def valid(self, name, arguments, entry):
+        if name == "read":
+            path = os.path.normpath(os.path.join(ROOT, str(arguments["path"])))
+            return not self.written_since(os.path.relpath(path, ROOT), entry["epoch"]) and digest(path) == entry["sha"]
+        return not arguments.get("fresh") and entry["epoch"] == self.epoch
+
+    def audit(self, record, name, arguments, entry, seen):
+        """Run a cached call again, unless a file changed since it was answered, and compare the outputs."""
+        started = time.monotonic()
+        if snapshot() != seen:
+            record["audit"] = "skipped"
+            return
+        if name == "read":
+            text, _ = read_file(os.path.normpath(os.path.join(ROOT, str(arguments["path"]))), *read_span(arguments))
+        else:
+            text, _ = run_command(str(arguments["command"]))
+            if snapshot() != seen:
+                record["audit_wrote"] = True
+        record["audit"] = "same" if sha(text) == entry["out"] else "differs"
+        record["audit_seconds"] = round(time.monotonic() - started, 3)
 
 
-def read_file(path, offset, limit):
+def read_file(path, start, count):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             lines = handle.read().splitlines(keepends=True)
     except OSError as error:
         return f"error: {error}", True
-    start = max(int(offset or 1), 1) - 1
-    chosen = lines[start:start + int(limit)] if limit else lines[start:]
+    chosen = lines[start - 1:start - 1 + count] if count else lines[start - 1:]
     text = "".join(chosen)
     return (text[:MAX_OUTPUT] + "\n[output cut]" if len(text) > MAX_OUTPUT else text), False
 
@@ -166,41 +316,60 @@ def run_command(command):
     return (text[:MAX_OUTPUT] + "\n[output cut]" if len(text) > MAX_OUTPUT else text), done.returncode != 0
 
 
-def log(record):
+CACHE = None
+
+
+def write_log(*_):
+    """Write every call's record to the workspace, once, when the client closes the server."""
+    global CACHE
+    cache, CACHE = CACHE, None
+    if cache is None:
+        return
     try:
-        with open(LOG, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record) + "\n")
+        with open(LOG, "w", encoding="utf-8") as handle:
+            for call in cache.calls:
+                handle.write(json.dumps(call["record"]) + "\n")
     except OSError:
         pass
-
-
-CACHE = Cache()
 
 
 def answer(request):
     method, params = request["method"], request.get("params") or {}
     if method == "initialize":
-        return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "toolcache", "version": "1.0.0"}}
+        return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "toolcache", "version": "2.0.0"}}, None
     if method == "ping":
-        return {}
+        return {}, None
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"tools": TOOLS}, None
     if method == "tools/call" and params.get("name") in ("read", "run"):
         arguments = params.get("arguments") or {}
         try:
-            text, failed = CACHE.call(params["name"], arguments)
+            text, failed, then = CACHE.call(params["name"], arguments)
         except (KeyError, TypeError, ValueError) as error:
-            text, failed = f"error: {error}", True
-        return {"content": [{"type": "text", "text": text}], "isError": failed}
+            text, failed, then = f"error: {error}", True, None
+        return {"content": [{"type": "text", "text": text}], "isError": failed}, then
     raise LookupError(method)
 
 
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    try:
-        reply = {"jsonrpc": "2.0", "id": request["id"], "result": answer(request)}
-    except LookupError as error:
-        reply = {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": f"no method {error}"}}
-    print(json.dumps(reply), flush=True)
+def main():
+    global CACHE
+    CACHE = Cache()
+    signal.signal(signal.SIGTERM, lambda *_: (write_log(), sys.exit(0)))
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "id" not in request:
+            continue
+        then = None
+        try:
+            result, then = answer(request)
+            reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        except LookupError as error:
+            reply = {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": f"no method {error}"}}
+        print(json.dumps(reply), flush=True)
+        if then is not None:
+            then()
+    write_log()
+
+
+if __name__ == "__main__":
+    main()
