@@ -4,8 +4,9 @@
 
 It reads report.yaml beside it (overrides as key=value after the script) and writes, beside it, numbers.tex (a macro for
 every number the report states, and the two sweep commands), task0.tex (one table per task) and main_plot.pdf, and,
-through repeats.py, the repeat analysis of the base harness against the variant: repeats.tex and repeats_plot.pdf, and,
-through batch.py, how the batch-read variant was used: batch.tex. A run
+through repeats.py, the repeat analysis of the base harness against the variant (repeats.tex and repeats_plot.pdf) and
+of every reference harness on every model (census.tex), and, through batch.py, how the batch-read variant was used
+(batch.tex). A run
 counts when it is of its task's current code and the benchmark's current version, as in ./run.sh view, and, for a variant
 (a harness with a folder in harnesses/), of its current code too: a sweep starts a changed variant's runs afresh but leaves
 the earlier ones in outputs/, where ./run.sh view still shows them; repeats.tex counts them apart. Every case of every
@@ -379,9 +380,11 @@ def main(config: ReportConfig) -> None:
     (HERE / "task0.tex").write_text(task0(config, grouped), encoding="utf-8")
     figure(config, grouped)
     repeats.write(config.tasks, config.models[0], config.base, config.variant, grouped, older)
+    references = [harness for harness in config.harnesses if harness not in variants_of(config)]
+    repeats.census(config.tasks, [(harness, model) for harness in references for model in config.models], grouped)
     if config.batch:
         batch.write(config.tasks, config.base, config.batch, models_of(config, config.batch), grouped)
-    print(f"wrote numbers.tex, task0.tex, main_plot.pdf, repeats.tex, repeats_plot.pdf{' and batch.tex' if config.batch else ''} in {HERE}")
+    print(f"wrote numbers.tex, task0.tex, main_plot.pdf, repeats.tex, repeats_plot.pdf, census.tex{' and batch.tex' if config.batch else ''} in {HERE}")
 
 
 if __name__ == "__main__":
