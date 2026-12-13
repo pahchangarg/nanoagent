@@ -3,10 +3,14 @@
     uv run --with matplotlib reports/<NetID>/make_numbers.py
 
 It reads report.yaml beside it (overrides as key=value after the script) and writes, beside it, numbers.tex (a macro for
-every number the report states), task0.tex (one table per task) and main_plot.pdf. A run counts when it is of its task's
-current code and the benchmark's current version, as in ./run.sh view. Every case of every task needs at least one such
-run on every harness and model listed, or the script fails naming the first missing one. A run that ended in an error
-(a 429 from the provider, say) is a failure, with its error as the reason.
+every number the report states, and the two sweep commands), task0.tex (one table per task) and main_plot.pdf, and,
+through repeats.py, the repeat analysis of the base harness against the variant: repeats.tex and repeats_plot.pdf. A run
+counts when it is of its task's current code and the benchmark's current version, as in ./run.sh view, and, for a variant
+(a harness with a folder in harnesses/), of its current code too: a sweep starts a changed variant's runs afresh but leaves
+the earlier ones in outputs/, where ./run.sh view still shows them; repeats.tex counts them apart. Every case of every
+task needs at least one such run on every harness and model listed, the variant on the first model only (the comparison's),
+or the script fails naming the first missing one. A run that ended in an error (a 429 from the provider, say) is a
+failure, with its error as the reason.
 """
 
 import json
@@ -23,8 +27,10 @@ from slimconfig import Config, load_config
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benchmark"))
+sys.path.insert(0, str(HERE))
 
 import plugins  # noqa: E402
+import repeats  # noqa: E402
 
 DIGITS = "Zero One Two Three Four Five Six Seven Eight Nine".split()
 
@@ -34,6 +40,9 @@ class ReportConfig(Config):
     tasks: list[str] = MISSING
     models: list[str] = MISSING
     harnesses: list[str] = MISSING
+    # The harness the variant builds on and the variant, compared call by call in repeats.tex (repeats.py).
+    base: str = "pi"
+    variant: str = "pi-toolcache"
 
 
 def macro(*parts: str) -> str:
@@ -50,26 +59,39 @@ def short(model: str) -> str:
     return model.split("/")[-1]
 
 
-def runs(config: ReportConfig) -> dict[tuple[str, str, str], list[dict]]:
-    """Each (task, harness, model)'s current runs, failing unless every case of the task has one."""
+def models_of(config: ReportConfig, harness: str) -> list[str]:
+    """The models a harness runs on in the report: every one listed, but the variant only the first, the comparison's."""
+    return config.models[:1] if harness == config.variant else config.models
+
+
+def runs(config: ReportConfig) -> tuple[dict[tuple[str, str, str], list[dict]], list[dict]]:
+    """Each (task, harness, model)'s current runs, failing unless every case of the task has one; and the runs of earlier
+    versions of a variant (a harness with a folder in harnesses/, whose runs' harness_version ends in +<its code hash>,
+    run.harness_version), which are not counted with the current ones."""
     version = plugins.benchmark_version()
     hashes = {task: plugins.task_code_hash(task) for task in config.tasks}
+    variants = {harness: plugins.code_hash(ROOT / "harnesses" / harness) for harness in config.harnesses if (ROOT / "harnesses" / harness).is_dir()}
     found: dict[tuple[str, str, str, str], list[dict]] = {}
+    older: list[dict] = []
     for path in sorted((ROOT / "outputs").glob("*/result.json")):
         result = json.loads(path.read_text(encoding="utf-8"))
         run = result["run"]
         if run["benchmark_version"] == version and hashes.get(run["task"]) == run["task_code_hash"]:
-            found.setdefault((run["task"], run["case"], run["harness"], run["model"]), []).append(result)
+            result["_folder"] = str(path.parent)
+            if run["harness"] in variants and not run["harness_version"].endswith("+" + variants[run["harness"]]):
+                older.append(result)
+            else:
+                found.setdefault((run["task"], run["case"], run["harness"], run["model"]), []).append(result)
     grouped: dict[tuple[str, str, str], list[dict]] = {}
     for task in config.tasks:
         for harness in config.harnesses:
-            for model in config.models:
+            for model in models_of(config, harness):
                 grouped[task, harness, model] = []
                 for case in plugins.use_cases(task):
                     if not (made := found.get((task, case.id, harness, model))):
                         raise SystemExit(f"outputs/ has no current run of {task} case {case.id} on {harness} and {model}: run it with ./run.sh sweep first")
                     grouped[task, harness, model] += made
-    return grouped
+    return grouped, older
 
 
 def right(result: dict) -> bool:
@@ -81,7 +103,7 @@ def why(result: dict) -> str:
 
 
 def stats(results: list[dict]) -> dict[str, float]:
-    """Runs, runs right, mean tokens and seconds per run, and total cost."""
+    """Runs, runs right, mean tokens, seconds (in all and in tools), model calls and tool calls per run, and total cost."""
     tokens = [r["efficiency"]["tokens"] for r in results]
     return {
         "runs": len(results),
@@ -90,42 +112,84 @@ def stats(results: list[dict]) -> dict[str, float]:
         "input": mean(t["input"] for t in tokens),
         "output": mean(t["output"] for t in tokens),
         "seconds": mean(r["efficiency"]["seconds"]["total"] for r in results),
+        "tool_seconds": mean(r["efficiency"]["seconds"]["tools"] for r in results),
+        "model_calls": mean(r["efficiency"]["model_calls"] for r in results),
+        "calls": mean(r["efficiency"]["tool_calls"] for r in results),
         "cost": sum(r["efficiency"]["cost_usd"] for r in results),
     }
 
 
+def listed(names: list[str]) -> str:
+    """A sweep's list argument, for \\texttt, breakable after each comma."""
+    return ",\\allowbreak ".join(tex(name) for name in names)
+
+
 def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> str:
     """For each harness and model over all the tasks, e.g. \\CodexDeepseekVFourOneFlashOneZeroOneSevenAccuracy, its
-    stats; then \\TotalRuns and \\TotalCost of every run counted."""
+    stats, and per task its mean tool calls per run (e.g. ...OneSevenMeetingSlotFinderCalls, the course's difficulty
+    measure on codex); then \\TotalRuns and \\TotalCost of every run counted, and the sweeps that made the runs:
+    \\SweepTaskZero (the reference harnesses on every model) and \\SweepCompare (the base and the variant on the first
+    model, with \\CompareRepeats, the fewest runs any case has on either); and \\ModelNames, the models listed."""
     lines = []
     for harness in config.harnesses:
-        for model in config.models:
+        for model in models_of(config, harness):
             s = stats([r for task in config.tasks for r in grouped[task, harness, model]])
-            values = {"Runs": s["runs"], "Right": s["right"], "Accuracy": f"{100 * s['right'] / s['runs']:.0f}", "Input": f"{s['input']:,.0f}",
-                      "Output": f"{s['output']:,.0f}", "Seconds": f"{s['seconds']:.1f}", "Cost": f"{s['cost']:.2f}"}
+            values = {
+                "Runs": s["runs"],
+                "Right": s["right"],
+                "Accuracy": f"{100 * s['right'] / s['runs']:.0f}",
+                "Input": f"{s['input']:,.0f}",
+                "Output": f"{s['output']:,.0f}",
+                "Seconds": f"{s['seconds']:.1f}",
+                "Cost": f"{s['cost']:.2f}",
+                "Calls": f"{s['calls']:.1f}",
+                "ModelCalls": f"{s['model_calls']:.1f}",
+                "InputPerCall": f"{s['input'] / s['model_calls']:,.0f}" if s["model_calls"] else "--",
+                "ToolShare": f"{100 * s['tool_seconds'] / s['seconds']:.0f}" if s["seconds"] else "--",
+            }
             lines += [f"\\newcommand{{\\{macro(harness, short(model))}{key}}}{{{value}}}" for key, value in values.items()]
+            lines += [f"\\newcommand{{\\{macro(harness, short(model), task)}Calls}}{{{stats(grouped[task, harness, model])['calls']:.1f}}}" for task in config.tasks]
     every = [r for made in grouped.values() for r in made]
     lines += [f"\\newcommand{{\\TotalRuns}}{{{len(every)}}}", f"\\newcommand{{\\TotalCost}}{{{sum(r['efficiency']['cost_usd'] for r in every):.2f}}}"]
+    references = [harness for harness in config.harnesses if harness != config.variant]
+    per_case: dict[tuple[str, str, str], int] = {}
+    for task in config.tasks:
+        for harness in (config.base, config.variant):
+            for r in grouped[task, harness, config.models[0]]:
+                per_case[task, r["run"]["case"], harness] = per_case.get((task, r["run"]["case"], harness), 0) + 1
+    repeats_made = min(per_case.values())
+    tasks = f"'tasks=[{listed(config.tasks)}]'"
+    names = ["\\texttt{" + tex(model).replace("/", "/\\allowbreak ") + "}" for model in config.models]
+    lines += [
+        f"\\newcommand{{\\SweepTaskZero}}{{./run.sh sweep {tasks} 'harnesses=[{listed(references)}]' 'models=[{listed(config.models)}]'}}",
+        f"\\newcommand{{\\SweepCompare}}{{./run.sh sweep {tasks} 'harnesses=[{listed([config.base, config.variant])}]' 'models=[{listed(config.models[:1])}]' repeats={repeats_made}}}",
+        f"\\newcommand{{\\CompareRepeats}}{{{repeats_made}}}",
+        f"\\newcommand{{\\ModelNames}}{{{' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names)}}}",
+    ]
     return "\n".join(lines) + "\n"
 
 
 def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> str:
-    """One table per task: a row per model and harness with the mean of each measurement over its runs and the runs right,
-    then every failed run with the verifier's reason or the harness's error."""
+    """One table per task: a row per model and harness with the mean of each measurement over its runs (and of its tool
+    calls) and the runs right, then every failed run with the verifier's reason or the harness's error."""
     parts = []
     for task in config.tasks:
         rows, failures = [], []
         for model in config.models:
             for harness in config.harnesses:
+                if (task, harness, model) not in grouped:
+                    continue
                 made = grouped[task, harness, model]
                 s = stats(made)
-                rows.append(f"{tex(short(model))} & {tex(harness)} & {s['cached']:,.0f} & {s['input']:,.0f} & {s['output']:,.0f} & {s['right']}/{s['runs']} & {s['seconds']:.1f} \\\\")
+                rows.append(
+                    f"{tex(short(model))} & {tex(harness)} & {s['cached']:,.0f} & {s['input']:,.0f} & {s['output']:,.0f} & {s['calls']:.1f} & {s['right']}/{s['runs']} & {s['seconds']:.1f} \\\\"
+                )
                 failures += [f"{tex(short(model))}, {tex(harness)}, case {r['run']['case']}: {tex(why(r))}" for r in made if not right(r)]
         parts += [
             f"\\paragraph{{{tex(task)}.}}",
-            "\\begin{center}\\small",
-            "\\begin{tabular}{llrrrcr}\\toprule",
-            "Model & Harness & Cached & Input (incl.\\ cached) & Output & Right & Latency (s) \\\\\\midrule",
+            "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{4pt}",
+            "\\begin{tabular}{llrrrrcr}\\toprule",
+            "Model & Harness & Cached & Input (incl.\\ cached) & Output & Tool calls & Right & Latency (s) \\\\\\midrule",
             *rows,
             "\\bottomrule\\end{tabular}\\end{center}",
             "\\noindent Failures: " + ("; ".join(failures) if failures else "none") + ".\n",
@@ -143,21 +207,24 @@ def figure(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]
         s = [stats(grouped[task, harness, model]) for task in config.tasks]
         top.bar(xs, [100 * x["right"] / x["runs"] for x in s], width, label=harness)
         bottom.bar(xs, [x["input"] for x in s], width)
+    top.set_ylim(0, 125)
+    top.set_yticks(range(0, 101, 20))
     top.set_ylabel("Runs right (%)")
     bottom.set_ylabel("Input tokens per run")
     bottom.set_xticks(range(len(config.tasks)), config.tasks, rotation=20, ha="right", fontsize=8)
-    top.legend(fontsize=8, ncol=len(config.harnesses))
+    top.legend(fontsize=8, ncol=len(config.harnesses), loc="upper center")
     top.set_title(model, fontsize=9)
     fig.tight_layout()
     fig.savefig(HERE / "main_plot.pdf")
 
 
 def main(config: ReportConfig) -> None:
-    grouped = runs(config)
+    grouped, older = runs(config)
     (HERE / "numbers.tex").write_text(numbers(config, grouped), encoding="utf-8")
     (HERE / "task0.tex").write_text(task0(config, grouped), encoding="utf-8")
     figure(config, grouped)
-    print(f"wrote numbers.tex, task0.tex and main_plot.pdf in {HERE}")
+    repeats.write(config.tasks, config.models[0], config.base, config.variant, grouped, older)
+    print(f"wrote numbers.tex, task0.tex, main_plot.pdf, repeats.tex and repeats_plot.pdf in {HERE}")
 
 
 if __name__ == "__main__":

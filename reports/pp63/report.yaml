@@ -6,3 +6,6 @@ tasks: [meeting-slot-finder, memory-pressure-planner, netcode-delay-replay, prer
 models: [deepseek/deepseek-v4.1-flash-1017]
 # The harnesses of your runs: the reference harnesses for Task 0, then your own.
 harnesses: [claude, codex, hermes, pi, dsh, pi-toolcache]
+# The harness the variant builds on, and the variant: repeats.tex compares them call by call (repeats.py).
+base: pi
+variant: pi-toolcache
