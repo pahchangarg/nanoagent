@@ -107,12 +107,13 @@ def why(result: dict) -> str:
 
 
 def stats(results: list[dict]) -> dict[str, float]:
-    """Runs, runs right, mean tokens (input, of it cached and not, output), seconds (in all and in tools), model calls and
-    tool calls per run, and total cost."""
+    """Runs, runs right, runs that ended in an error, mean tokens (input, of it cached and not, output), seconds (in all and
+    in tools), model calls and tool calls per run, and total cost."""
     tokens = [r["efficiency"]["tokens"] for r in results]
     return {
         "runs": len(results),
         "right": sum(map(right, results)),
+        "errors": sum(r["result"]["error"] is not None for r in results),
         "cached": mean(t["cached_input"] for t in tokens),
         "uncached": mean(t["input"] - t["cached_input"] for t in tokens),
         "input": mean(t["input"] for t in tokens),
@@ -138,6 +139,8 @@ def values_of(s: dict[str, float]) -> dict[str, str]:
     return {
         "Runs": str(s["runs"]),
         "Right": str(s["right"]),
+        "Errors": str(s["errors"]),
+        "Wrong": str(s["runs"] - s["right"] - s["errors"]),
         "Accuracy": f"{100 * s['right'] / s['runs']:.0f}",
         "Input": f"{s['input']:,.0f}",
         "Cached": f"{s['cached']:,.0f}",
@@ -174,10 +177,11 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
     difficulty measure on codex), and for the base and the variant on the first model all its stats per task (e.g.
     ...OneSevenMeetingSlotFinderInput); the variant's change from the base over all tasks and per task
     (\\CompareInputChange, \\CompareMeetingSlotFinderInputChange: compared); per model, over the reference harnesses,
-    the runs, the failed runs and those whose final reply had no answer block (e.g. \\GeminiThreeOneFlashLiteFailures,
-    ...NoAnswer); then \\TotalRuns and \\TotalCost of every run counted, and the sweeps that made the runs:
-    \\SweepTaskZero (the reference harnesses on every model) and \\SweepCompare (the base and the variant on the first
-    model, with \\CompareRepeats, the fewest runs any case has on either); and \\ModelNames, the models listed."""
+    the runs, the failed runs, those that ended in an error and those whose final reply had no answer block (e.g.
+    \\GeminiThreeOneFlashLiteFailures, ...Errors, ...NoAnswer); then \\TotalRuns and \\TotalCost of every run counted,
+    and the sweeps that made the runs: \\SweepTaskZero (the reference harnesses on every model) and \\SweepCompare (the
+    base and the variant on the first model, with \\CompareRepeats, the fewest runs any case has on either); and
+    \\ModelNames, the models listed."""
     lines = []
     first = config.models[0]
     for harness in config.harnesses:
@@ -200,6 +204,7 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
         lines += [
             f"\\newcommand{{\\{macro(short(model))}Runs}}{{{len(made)}}}",
             f"\\newcommand{{\\{macro(short(model))}Failures}}{{{len(failed)}}}",
+            f"\\newcommand{{\\{macro(short(model))}Errors}}{{{sum(r['result']['error'] is not None for r in made)}}}",
             f"\\newcommand{{\\{macro(short(model))}NoAnswer}}{{{sum(NO_ANSWER.search(why(r)) is not None for r in failed)}}}",
         ]
     every = [r for made in grouped.values() for r in made]

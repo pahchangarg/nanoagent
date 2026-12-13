@@ -42,6 +42,8 @@ CACHED = re.compile(r"\[cached\] Unchanged: same result as toolcache call (\d+) 
 WRITES = re.compile(r"(?<![-=<>&\d])>>?\s*(?!/dev/null)[\w./~\"'$]|\b(tee|rm|mv|cp|mkdir|touch|chmod|ln|git)\b|\bsed\s+-i|\b(pip3?|npm|uv)\s+(install|add|sync)\b|write_text\(|open\([^)]*['\"][wax]")
 WORKSPACE = re.compile(r"Current working directory: (\S+)")
 THRESHOLDS = [0, 4, 8, 12, 16, 20]
+# The tools counted by name in repeats.tex (\\RepBaseToolBash, \\RepCacheToolMcpToolcacheRead): pi's own and the cache's.
+TOOLS = ["read", "bash", "write", "edit", "mcp__toolcache__read", "mcp__toolcache__run"]
 # The buckets' colors in the figure: the first three slots of the categorical palette make_numbers.py uses, which
 # pass the colorblind and normal-vision separation checks pairwise on white; the bucket table carries the values.
 BUCKET_COLORS = {"first": "#257de0", "near": "#f47230", "repeat": "#00b894"}
@@ -136,7 +138,8 @@ def classify(calls: list[dict], workspace: str | None) -> list[dict]:
     return rows
 
 
-def summary(rows: list[dict]) -> dict[str, float]:
+def summary(rows: list[dict]) -> dict:
+    """A run's counts of calls by bucket, of repeats by kind, and of calls by tool name (tools)."""
     repeats = [r for r in rows if r["bucket"] in ("exact", "normalized")]
     executed = [r for r in repeats if r["reducible"] and not r["served"]]
     return {
@@ -152,6 +155,7 @@ def summary(rows: list[dict]) -> dict[str, float]:
         "executed": len(executed),
         "executed_chars": sum(r["chars"] for r in executed),
         "served_chars": sum(r["repeated_chars"] for r in repeats if r["served"]),
+        "tools": {tool: sum(r["tool"] == tool for r in rows) for tool in {r["tool"] for r in rows}},
     }
 
 
@@ -220,8 +224,9 @@ def totals(runs: list[dict], near: list[tuple[int, bool]]) -> dict[str, str]:
 
 def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, older: list[dict] = ()) -> None:
     """repeats.tex: for the base (\\RepBase...) and the variant (\\RepCache...) over all tasks the per-run means and the
-    totals, and per task the same (e.g. \\RepCacheMeetingSlotFinderNear); the audit, the near pairs and the earlier
-    versions; the bucket table and the near-repeat table. Then repeats_plot.pdf."""
+    totals, the calls by tool name (\\RepCacheToolWrite) and the runs that called no cache tool, and per task the same
+    means and totals (e.g. \\RepCacheMeetingSlotFinderNear); the audit, the near pairs and the earlier versions; the
+    bucket table and the near-repeat table. Then repeats_plot.pdf."""
     found = analyse(tasks, model, base, variant, grouped)
     per, near, audits = found["per"], found["near"], found["audits"]
     every = {harness: [s for task in tasks for s in per[task, harness]] for harness in (base, variant)}
@@ -237,6 +242,12 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
             }
             lines += [f"\\newcommand{{\\{macro('Rep', name, task, key)}}}{{{value}}}" for key, value in values.items()]
         lines += [f"\\newcommand{{\\{macro('Rep', name, key)}}}{{{value}}}" for key, value in totals(every[harness], [n for task in tasks for n in found["near_by"][task, harness]]).items()]
+        used = {tool: sum(s["tools"].get(tool, 0) for s in every[harness]) for tool in {t for s in every[harness] for t in s["tools"]}}
+        lines += [f"\\newcommand{{\\{macro('Rep', name, 'Tool', tool)}}}{{{used.get(tool, 0)}}}" for tool in TOOLS]
+        lines += [
+            f"\\newcommand{{\\{macro('Rep', name, 'Tool', 'Other')}}}{{{sum(n for tool, n in used.items() if tool not in TOOLS)}}}",
+            f"\\newcommand{{\\{macro('Rep', name, 'RunsWithoutCacheTools')}}}{{{sum(not any(tool.startswith('mcp__') for tool in s['tools']) for s in every[harness])}}}",
+        ]
         runs = every[harness]
         values = {
             "Runs": len(runs),
