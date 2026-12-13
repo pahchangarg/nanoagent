@@ -30,6 +30,7 @@ import importlib.util
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from statistics import mean
 
@@ -47,6 +48,7 @@ def _server():
     """harnesses/pi-toolcache/toolcache_server.py as a module, for its normalization and SimHash."""
     spec = importlib.util.spec_from_file_location("toolcache_server", ROOT / "harnesses" / "pi-toolcache" / "toolcache_server.py")
     module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True  # no __pycache__ in the harness's folder
     spec.loader.exec_module(module)
     return module
 
@@ -217,6 +219,7 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
             "ServedTotal": sum(s["served"] for s in runs),
             "ExecutedChars": f"{mean_of(runs, 'executed_chars'):,.0f}",
             "NativeShare": percent(sum(s["native"] for s in runs), sum(s["calls"] for s in runs)),
+            "HitRate": percent(sum(s["served"] for s in runs), sum(s["calls"] - s["native"] for s in runs)),
         }
         lines += [f"\\newcommand{{\\{macro('Rep', name, key)}}}{{{value}}}" for key, value in values.items()]
     base_executed, cache_executed = mean_of(every[base], "executed"), mean_of(every[variant], "executed")
@@ -233,13 +236,7 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
         f"\\newcommand{{\\RepNearPairs}}{{{len(near)}}}",
         f"\\newcommand{{\\RepNearDiffer}}{{{percent(sum(d for _, d in near), len(near))}}}",
     ]
-    old = [r for r in older if r["run"]["harness"] == variant and r["run"]["model"] == model]
-    lines += [
-        f"\\newcommand{{\\RepOldRuns}}{{{len(old)}}}",
-        f"\\newcommand{{\\RepOldVersions}}{{{len({r['run']['harness_version'] for r in old})}}}",
-        f"\\newcommand{{\\RepOldTasks}}{{{len({r['run']['task'] for r in old})}}}",
-        f"\\newcommand{{\\RepOldServed}}{{{sum(summary(classify(*calls_of(Path(r['_folder']))))['served'] for r in old)}}}",
-    ]
+    lines += older_versions([r for r in older if r["run"]["harness"] == variant and r["run"]["model"] == model])
     rows = []
     for task in tasks:
         for harness in (base, variant):
@@ -268,6 +265,29 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
     lines += ["\\newcommand{\\RepBucketTable}{" + "\n".join(buckets) + "}", "\\newcommand{\\RepNearTable}{" + "\n".join(near_table) + "}"]
     (HERE / "repeats.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
     plot(tasks, base, variant, per)
+
+
+def older_versions(old: list[dict]) -> list[str]:
+    """The variant's earlier versions, in the order they first ran (\\RepOldOne..., \\RepOldTwo...), and all of them
+    (\\RepOld...): runs, calls answered from the cache, cache calls that hit the server's own command timeout, and runs
+    that ended in an error (such as the benchmark's time limit)."""
+
+    def stats(made: list[dict]) -> dict[str, int]:
+        calls = [calls_of(Path(r["_folder"])) for r in made]
+        return {
+            "Runs": len(made),
+            "Tasks": len({r["run"]["task"] for r in made}),
+            "Served": sum(summary(classify(*found))["served"] for found in calls),
+            "TimedOut": sum((c["output"] or "").startswith("error: timed out after") for found, _ in calls for c in found if c["name"].startswith("mcp__")),
+            "Errors": sum(r["result"]["error"] is not None for r in made),
+        }
+
+    versions = sorted({r["run"]["harness_version"] for r in old}, key=lambda v: min(r["run"]["started_at"] for r in old if r["run"]["harness_version"] == v))
+    groups = [("", old)] + [(DIGITS[i], [r for r in old if r["run"]["harness_version"] == v]) for i, v in enumerate(versions, 1)]
+    lines = [f"\\newcommand{{\\RepOldVersions}}{{{len(versions)}}}"]
+    for name, made in groups:
+        lines += [f"\\newcommand{{\\{macro('Rep', 'Old', name, key)}}}{{{value}}}" for key, value in stats(made).items()]
+    return lines
 
 
 def plot(tasks: list[str], base: str, variant: str, per: dict) -> None:

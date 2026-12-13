@@ -166,7 +166,50 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
         f"\\newcommand{{\\CompareRepeats}}{{{repeats_made}}}",
         f"\\newcommand{{\\ModelNames}}{{{' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names)}}}",
     ]
+    lines += spread(config, grouped, repeats_made)
     return "\n".join(lines) + "\n"
+
+
+def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]], repeats_made: int) -> list[str]:
+    """How stable the comparison is across its repeats: each case's runs on the base and the variant (first model) taken
+    in the order they started, the k-th run of every case making repeat k. Per task and harness, the runs right and the
+    mean input tokens of each repeat (\\SpreadTable); over all tasks, the lowest and highest of each across the repeats
+    (e.g. \\SpreadBaseRightLow, \\SpreadCacheInputHigh)."""
+    model = config.models[0]
+
+    def by_repeat(made: list[dict]) -> list[list[dict]]:
+        cases: dict[tuple[str, str], list[dict]] = {}
+        for r in made:
+            cases.setdefault((r["run"]["task"], r["run"]["case"]), []).append(r)
+        ordered = [sorted(runs, key=lambda r: r["run"]["started_at"]) for runs in cases.values()]
+        return [[runs[k] for runs in ordered] for k in range(repeats_made)]
+
+    rows, lines = [], []
+    for harness, name in ((config.base, "Base"), (config.variant, "Cache")):
+        overall = by_repeat([r for task in config.tasks for r in grouped[task, harness, model]])
+        rights = [sum(map(right, made)) for made in overall]
+        inputs = [mean(r["efficiency"]["tokens"]["input"] for r in made) for made in overall]
+        lines += [
+            f"\\newcommand{{\\Spread{name}RightLow}}{{{min(rights)}}}",
+            f"\\newcommand{{\\Spread{name}RightHigh}}{{{max(rights)}}}",
+            f"\\newcommand{{\\Spread{name}Cases}}{{{len(overall[0])}}}",
+            f"\\newcommand{{\\Spread{name}InputLow}}{{{min(inputs):,.0f}}}",
+            f"\\newcommand{{\\Spread{name}InputHigh}}{{{max(inputs):,.0f}}}",
+        ]
+    for task in config.tasks:
+        for harness in (config.base, config.variant):
+            repeats = by_repeat(grouped[task, harness, model])
+            right_by = " / ".join(f"{sum(map(right, made))}" for made in repeats)
+            input_by = " / ".join(f"{mean(r['efficiency']['tokens']['input'] for r in made):,.0f}" for made in repeats)
+            rows.append(f"{tex(task) if harness == config.base else ''} & \\texttt{{{tex(harness)}}} & {right_by} & {input_by} \\\\")
+    table = [
+        "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{4pt}",
+        "\\begin{tabular}{llcc}\\toprule",
+        f"Task & Harness & Runs right, repeat 1 / \\ldots / {repeats_made} & Input tokens per run, repeat 1 / \\ldots / {repeats_made} \\\\\\midrule",
+        *rows,
+        "\\bottomrule\\end{tabular}\\end{center}",
+    ]
+    return lines + ["\\newcommand{\\SpreadTable}{" + "\n".join(table) + "}"]
 
 
 def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> str:
