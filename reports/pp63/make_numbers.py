@@ -362,7 +362,7 @@ def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]])
                 failures += [f"{tex(short(model))}, {tex(harness)}, case {r['run']['case']}: {tex(why(r))}" for r in made if not right(r)]
         parts += [
             f"\\paragraph{{{tex(task)}.}}",
-            "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{4pt}",
+            "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{3pt}",
             "\\begin{tabular}{llrrrrcr}\\toprule",
             "Model & Harness & Cached & Input (incl.\\ cached) & Output & Tool calls & Right & Latency (s) \\\\\\midrule",
             *rows,
