@@ -4,11 +4,12 @@
 
 It reads report.yaml beside it (overrides as key=value after the script) and writes, beside it, numbers.tex (a macro for
 every number the report states, and the two sweep commands), task0.tex (one table per task) and main_plot.pdf, and,
-through repeats.py, the repeat analysis of the base harness against the variant: repeats.tex and repeats_plot.pdf. A run
+through repeats.py, the repeat analysis of the base harness against the variant: repeats.tex and repeats_plot.pdf, and,
+through batch.py, how the batch-read variant was used: batch.tex. A run
 counts when it is of its task's current code and the benchmark's current version, as in ./run.sh view, and, for a variant
 (a harness with a folder in harnesses/), of its current code too: a sweep starts a changed variant's runs afresh but leaves
 the earlier ones in outputs/, where ./run.sh view still shows them; repeats.tex counts them apart. Every case of every
-task needs at least one such run on every harness and model listed, the variant on the first model only (the comparison's),
+task needs at least one such run on every harness and model listed, a variant only on the models report.yaml gives it,
 or the script fails naming the first missing one. A run that ended in an error (a 429 from the provider, say) is a
 failure, with its error as the reason.
 """
@@ -16,7 +17,7 @@ failure, with its error as the reason.
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean
 
@@ -29,6 +30,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benchmark"))
 sys.path.insert(0, str(HERE))
 
+import batch  # noqa: E402
 import plugins  # noqa: E402
 import repeats  # noqa: E402
 
@@ -47,6 +49,10 @@ class ReportConfig(Config):
     # The harness the variant builds on and the variant, compared call by call in repeats.tex (repeats.py).
     base: str = "pi"
     variant: str = "pi-toolcache"
+    # A second variant, the batch-read one (harnesses/pi-toolcache-batch/), compared with the base on each of
+    # batch_models (the first model when empty), and whose use batch.tex reports; none when empty.
+    batch: str = ""
+    batch_models: list[str] = field(default_factory=list)
 
 
 def macro(*parts: str) -> str:
@@ -63,9 +69,22 @@ def short(model: str) -> str:
     return model.split("/")[-1]
 
 
+def variants_of(config: ReportConfig) -> dict[str, list[str]]:
+    """Each variant and the models it ran on: the variant on the first model, and the batch variant on its models."""
+    found = {config.variant: config.models[:1]}
+    if config.batch:
+        found[config.batch] = list(config.batch_models) or config.models[:1]
+    return found
+
+
 def models_of(config: ReportConfig, harness: str) -> list[str]:
-    """The models a harness runs on in the report: every one listed, but the variant only the first, the comparison's."""
-    return config.models[:1] if harness == config.variant else config.models
+    """The models a harness runs on in the report: every one listed, but a variant only those it ran on."""
+    return list(variants_of(config).get(harness, config.models))
+
+
+def comparisons(config: ReportConfig) -> list[tuple[str, str]]:
+    """Each (variant, model) the report compares with the base on that model."""
+    return [(variant, model) for variant, models in variants_of(config).items() for model in models]
 
 
 def runs(config: ReportConfig) -> tuple[dict[tuple[str, str, str], list[dict]], list[dict]]:
@@ -174,30 +193,44 @@ def listed(names: list[str]) -> str:
 def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> str:
     """For each harness and model over all the tasks, e.g. \\CodexDeepseekVFourOneFlashOneZeroOneSevenAccuracy, its
     stats (values_of), and per task its mean tool calls per run (e.g. ...OneSevenMeetingSlotFinderCalls, the course's
-    difficulty measure on codex), and for the base and the variant on the first model all its stats per task (e.g.
-    ...OneSevenMeetingSlotFinderInput); the variant's change from the base over all tasks and per task
-    (\\CompareInputChange, \\CompareMeetingSlotFinderInputChange: compared); per model, over the reference harnesses,
-    the runs, the failed runs, those that ended in an error and those whose final reply had no answer block (e.g.
-    \\GeminiThreeOneFlashLiteFailures, ...Errors, ...NoAnswer); then \\TotalRuns and \\TotalCost of every run counted,
-    and the sweeps that made the runs: \\SweepTaskZero (the reference harnesses on every model) and \\SweepCompare (the
-    base and the variant on the first model, with \\CompareRepeats, the fewest runs any case has on either); and
+    difficulty measure on codex), and for the base and every variant on each model of a comparison all its stats per task
+    (e.g. ...OneSevenMeetingSlotFinderInput); each variant's change from the base on each of its models, over all tasks
+    and per task (\\ComparePiToolcacheBatchGeminiThreeOneFlashLiteInputChange, ...LiteMeetingSlotFinderInputChange:
+    compared), and the same for the variant on the first model under shorter names (\\CompareInputChange,
+    \\CompareMeetingSlotFinderInputChange); per model, over the reference harnesses, the runs, the failed runs, those
+    that ended in an error and those whose final reply had no answer block (e.g. \\GeminiThreeOneFlashLiteFailures,
+    ...Errors, ...NoAnswer); then \\TotalRuns and \\TotalCost of every run counted, and the sweeps that made the runs:
+    \\SweepTaskZero (the reference harnesses on every model), \\SweepCompare (the base and the variant on the first model,
+    with \\CompareRepeats, the fewest runs any case has on either) and, per variant, \\SweepComparePiToolcacheBatch (the
+    base and that variant on its models, with \\CompareRepeatsPiToolcacheBatch); the spread across repeats (spread); and
     \\ModelNames, the models listed."""
     lines = []
     first = config.models[0]
+    variants = variants_of(config)
+    compared_models = {model for _, model in comparisons(config)}
     for harness in config.harnesses:
         for model in models_of(config, harness):
             s = stats([r for task in config.tasks for r in grouped[task, harness, model]])
             lines += [f"\\newcommand{{\\{macro(harness, short(model))}{key}}}{{{value}}}" for key, value in values_of(s).items()]
+            full = harness in variants or (harness == config.base and model in compared_models)
             for task in config.tasks:
                 t = stats(grouped[task, harness, model])
-                chosen = values_of(t) if model == first and harness in (config.base, config.variant) else {"Calls": values_of(t)["Calls"]}
+                chosen = values_of(t) if full else {"Calls": values_of(t)["Calls"]}
                 lines += [f"\\newcommand{{\\{macro(harness, short(model), task)}{key}}}{{{value}}}" for key, value in chosen.items()]
-    base_runs = {task: stats(grouped[task, config.base, first]) for task in config.tasks}
-    variant_runs = {task: stats(grouped[task, config.variant, first]) for task in config.tasks}
-    lines += compared("", stats([r for task in config.tasks for r in grouped[task, config.base, first]]), stats([r for task in config.tasks for r in grouped[task, config.variant, first]]))
-    for task in config.tasks:
-        lines += compared(task, base_runs[task], variant_runs[task])
-    references = [harness for harness in config.harnesses if harness != config.variant]
+
+    def over(harness: str, model: str, tasks: list[str]) -> dict[str, float]:
+        return stats([r for task in tasks for r in grouped[task, harness, model]])
+
+    if (config.variant, first) in comparisons(config):
+        lines += compared("", over(config.base, first, config.tasks), over(config.variant, first, config.tasks))
+        for task in config.tasks:
+            lines += compared(task, over(config.base, first, [task]), over(config.variant, first, [task]))
+    for variant, model in comparisons(config):
+        name = f"{variant} {short(model)}"
+        lines += compared(name, over(config.base, model, config.tasks), over(variant, model, config.tasks))
+        for task in config.tasks:
+            lines += compared(f"{name} {task}", over(config.base, model, [task]), over(variant, model, [task]))
+    references = [harness for harness in config.harnesses if harness not in variants]
     for model in config.models:
         made = [r for task in config.tasks for harness in references for r in grouped[task, harness, model]]
         failed = [r for r in made if not right(r)]
@@ -209,30 +242,47 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
         ]
     every = [r for made in grouped.values() for r in made]
     lines += [f"\\newcommand{{\\TotalRuns}}{{{len(every)}}}", f"\\newcommand{{\\TotalCost}}{{{sum(r['efficiency']['cost_usd'] for r in every):.2f}}}"]
-    per_case: dict[tuple[str, str, str], int] = {}
-    for task in config.tasks:
-        for harness in (config.base, config.variant):
-            for r in grouped[task, harness, config.models[0]]:
-                per_case[task, r["run"]["case"], harness] = per_case.get((task, r["run"]["case"], harness), 0) + 1
-    repeats_made = min(per_case.values())
+
+    def fewest(variant: str, models: list[str]) -> int:
+        """The fewest runs any case has on the base or the variant, on any of the models."""
+        per_case: dict[tuple[str, str, str, str], int] = {}
+        for model in models:
+            for task in config.tasks:
+                for harness in (config.base, variant):
+                    for r in grouped[task, harness, model]:
+                        per_case[task, r["run"]["case"], harness, model] = per_case.get((task, r["run"]["case"], harness, model), 0) + 1
+        return min(per_case.values())
+
     tasks = f"'tasks=[{listed(config.tasks)}]'"
     names = ["\\texttt{" + tex(model).replace("/", "/\\allowbreak ") + "}" for model in config.models]
     lines += [
         f"\\newcommand{{\\SweepTaskZero}}{{./run.sh sweep {tasks} 'harnesses=[{listed(references)}]' 'models=[{listed(config.models)}]'}}",
-        f"\\newcommand{{\\SweepCompare}}{{./run.sh sweep {tasks} 'harnesses=[{listed([config.base, config.variant])}]' 'models=[{listed(config.models[:1])}]' repeats={repeats_made}}}",
-        f"\\newcommand{{\\CompareRepeats}}{{{repeats_made}}}",
         f"\\newcommand{{\\ModelNames}}{{{' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names)}}}",
     ]
-    lines += spread(config, grouped, repeats_made)
+    if (config.variant, first) in comparisons(config):
+        repeats_made = fewest(config.variant, [first])
+        lines += [
+            f"\\newcommand{{\\SweepCompare}}{{./run.sh sweep {tasks} 'harnesses=[{listed([config.base, config.variant])}]' 'models=[{listed([first])}]' repeats={repeats_made}}}",
+            f"\\newcommand{{\\CompareRepeats}}{{{repeats_made}}}",
+        ]
+        lines += spread(config, grouped, config.variant, first, repeats_made, ("Base", "Cache"), "SpreadTable")
+    for variant, models in variants.items():
+        made = fewest(variant, models)
+        lines += [
+            f"\\newcommand{{\\{macro('SweepCompare', variant)}}}{{./run.sh sweep {tasks} 'harnesses=[{listed([config.base, variant])}]' 'models=[{listed(models)}]' repeats={made}}}",
+            f"\\newcommand{{\\{macro('CompareRepeats', variant)}}}{{{made}}}",
+        ]
+        for model in models:
+            name = macro(variant, short(model))
+            lines += spread(config, grouped, variant, model, fewest(variant, [model]), (f"{name}Base", f"{name}Variant"), f"SpreadTable{name}")
     return "\n".join(lines) + "\n"
 
 
-def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]], repeats_made: int) -> list[str]:
-    """How stable the comparison is across its repeats: each case's runs on the base and the variant (first model) taken
-    in the order they started, the k-th run of every case making repeat k. Per task and harness, the runs right and the
-    mean input tokens of each repeat (\\SpreadTable); over all tasks, the lowest and highest of each across the repeats
-    (e.g. \\SpreadBaseRightLow, \\SpreadCacheInputHigh)."""
-    model = config.models[0]
+def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]], variant: str, model: str, repeats_made: int, names: tuple[str, str], table_name: str) -> list[str]:
+    """How stable a comparison is across its repeats: each case's runs on the base and the variant on the model taken in
+    the order they started, the k-th run of every case making repeat k. Per task and harness, the runs right and the mean
+    input tokens of each repeat (\\<table_name>); over all tasks, the lowest and highest of each across the repeats (e.g.
+    \\SpreadBaseRightLow, \\SpreadCacheInputHigh, with names ("Base", "Cache"))."""
 
     def by_repeat(made: list[dict]) -> list[list[dict]]:
         cases: dict[tuple[str, str], list[dict]] = {}
@@ -242,7 +292,7 @@ def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]
         return [[runs[k] for runs in ordered] for k in range(repeats_made)]
 
     rows, lines = [], []
-    for harness, name in ((config.base, "Base"), (config.variant, "Cache")):
+    for harness, name in zip((config.base, variant), names, strict=True):
         overall = by_repeat([r for task in config.tasks for r in grouped[task, harness, model]])
         rights = [sum(map(right, made)) for made in overall]
         inputs = [mean(r["efficiency"]["tokens"]["input"] for r in made) for made in overall]
@@ -254,7 +304,7 @@ def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]
             f"\\newcommand{{\\Spread{name}InputHigh}}{{{max(inputs):,.0f}}}",
         ]
     for task in config.tasks:
-        for harness in (config.base, config.variant):
+        for harness in (config.base, variant):
             repeats = by_repeat(grouped[task, harness, model])
             right_by = " / ".join(f"{sum(map(right, made))}" for made in repeats)
             input_by = " / ".join(f"{mean(r['efficiency']['tokens']['input'] for r in made):,.0f}" for made in repeats)
@@ -266,7 +316,7 @@ def spread(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]
         *rows,
         "\\bottomrule\\end{tabular}\\end{center}",
     ]
-    return lines + ["\\newcommand{\\SpreadTable}{" + "\n".join(table) + "}"]
+    return lines + [f"\\newcommand{{\\{table_name}}}{{" + "\n".join(table) + "}"]
 
 
 def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> str:
@@ -329,7 +379,9 @@ def main(config: ReportConfig) -> None:
     (HERE / "task0.tex").write_text(task0(config, grouped), encoding="utf-8")
     figure(config, grouped)
     repeats.write(config.tasks, config.models[0], config.base, config.variant, grouped, older)
-    print(f"wrote numbers.tex, task0.tex, main_plot.pdf, repeats.tex and repeats_plot.pdf in {HERE}")
+    if config.batch:
+        batch.write(config.tasks, config.base, config.batch, models_of(config, config.batch), grouped)
+    print(f"wrote numbers.tex, task0.tex, main_plot.pdf, repeats.tex, repeats_plot.pdf{' and batch.tex' if config.batch else ''} in {HERE}")
 
 
 if __name__ == "__main__":

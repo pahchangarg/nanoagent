@@ -68,8 +68,16 @@ def kind(name: str) -> str:
 
 
 def calls_of(folder: Path) -> tuple[list[dict], str | None]:
-    """The run's tool calls in the order the model made them, each {name, arguments, output}, and its workspace path."""
+    """The run's tool calls in the order the model made them, each {name, arguments, output}, and its workspace path.
+
+    A call's result is found by its tool_call_id wherever the transcript holds it, since some harnesses log a result
+    before the call it answers. A call with no result has output None."""
     entries = json.loads((folder / "transcript.json").read_text(encoding="utf-8"))["entries"]
+    results = {
+        entry["tool_call_id"]: entry["content"] if isinstance(entry["content"], str) else json.dumps(entry["content"], sort_keys=True)
+        for entry in entries
+        if entry["type"] == "tool_result" and entry.get("tool_call_id") is not None
+    }
     workspace = None
     calls: dict[str, dict] = {}
     for entry in entries:
@@ -83,10 +91,8 @@ def calls_of(folder: Path) -> tuple[list[dict], str | None]:
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError:
                     arguments = {"text": arguments}
-            calls[entry["tool_call_id"]] = {"name": entry["content"]["name"], "arguments": arguments if isinstance(arguments, dict) else {"value": arguments}, "output": None}
-        elif entry["type"] == "tool_result" and entry.get("tool_call_id") in calls:
-            content = entry["content"]
-            calls[entry["tool_call_id"]]["output"] = content if isinstance(content, str) else json.dumps(content, sort_keys=True)
+            call_id = entry["tool_call_id"]
+            calls[call_id] = {"name": entry["content"]["name"], "arguments": arguments if isinstance(arguments, dict) else {"value": arguments}, "output": results.get(call_id)}
     return list(calls.values()), workspace
 
 
@@ -112,6 +118,7 @@ def classify(calls: list[dict], workspace: str | None) -> list[dict]:
     rows = []
     for call in calls:
         exact, key, text = keys(call["name"], call["arguments"], workspace)
+        known = call["output"] is not None
         output = call["output"] or ""
         served = kind(call["name"]) in ("read", "run") and call["name"].startswith("mcp__") and CACHED.fullmatch(output.strip()) is not None
         value = SERVER.simhash(text)
@@ -122,18 +129,20 @@ def classify(calls: list[dict], workspace: str | None) -> list[dict]:
             writer = kind(call["name"]) == "write" or (kind(call["name"]) == "run" and WRITES.search(str(call["arguments"].get("command", ""))) is not None)
             row.update(
                 bucket="exact" if any(other["exact"] == exact for other in same_key) else "normalized",
-                reducible=served or (output == earlier["output"] and not writer),
+                reducible=served or (known and earlier["known"] and output == earlier["output"] and not writer),
                 repeated_chars=len(earlier["output"]),
             )
-            effective = earlier["output"] if served else output
+            effective, effective_known = (earlier["output"], earlier["known"]) if served else (output, known)
         else:
             near = min(((bin(other["simhash"] ^ value).count("1"), -i) for i, other in enumerate(seen) if other["name"] == call["name"]), default=None)
             if near is not None and near[0] <= SERVER.NEAR_BITS:
-                row.update(bucket="near", bits=near[0], differs=output != seen[-near[1]]["output"])
+                other = seen[-near[1]]
+                # A pair with an output the transcript does not hold is left out of the shares (differs None).
+                row.update(bucket="near", bits=near[0], differs=output != other["output"] if known and other["known"] else None)
             else:
                 row["bucket"] = "first"
-            effective = output
-        seen.append({"name": call["name"], "key": key, "exact": exact, "simhash": value, "output": effective})
+            effective, effective_known = output, known
+        seen.append({"name": call["name"], "key": key, "exact": exact, "simhash": value, "output": effective, "known": effective_known})
         rows.append(row)
     return rows
 
@@ -184,7 +193,7 @@ def analyse(tasks: list[str], model: str, base: str, variant: str, grouped: dict
     earlier call's; every near call's of both harnesses; the variant's audits."""
     per: dict[tuple[str, str], list[dict]] = {}
     near_by: dict[tuple[str, str], list[tuple[int, bool]]] = {}
-    near: list[tuple[int, bool]] = []
+    near: list[tuple[int, bool | None]] = []
     audits = {"same": 0, "differs": 0, "skipped": 0, "missing": 0}
     logs = 0
     for task in tasks:
@@ -204,11 +213,17 @@ def analyse(tasks: list[str], model: str, base: str, variant: str, grouped: dict
     return {"per": per, "near": near, "near_by": near_by, "audits": audits, "logs": logs}
 
 
+def differ_share(pairs: list[tuple[int, bool | None]]) -> str:
+    """The percent of near pairs whose two outputs differ, over the pairs whose outputs the transcripts both hold."""
+    known = [d for _, d in pairs if d is not None]
+    return percent(sum(known), len(known))
+
+
 def mean_of(summaries: list[dict], key: str) -> float:
     return mean(s[key] for s in summaries) if summaries else 0.0
 
 
-def totals(runs: list[dict], near: list[tuple[int, bool]]) -> dict[str, str]:
+def totals(runs: list[dict], near: list[tuple[int, bool | None]]) -> dict[str, str]:
     """Counts over the runs: calls, repeats (exact or normalized), legitimate and reducible ones, answers from the cache,
     near calls and the share of them whose output differs from the earlier call's."""
     return {
@@ -218,7 +233,7 @@ def totals(runs: list[dict], near: list[tuple[int, bool]]) -> dict[str, str]:
         "ReducibleTotal": str(sum(s["reducible"] for s in runs)),
         "ServedTotal": str(sum(s["served"] for s in runs)),
         "NearTotal": str(len(near)),
-        "NearDiffer": percent(sum(d for _, d in near), len(near)),
+        "NearDiffer": differ_share(near),
     }
 
 
@@ -277,7 +292,7 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
         f"\\newcommand{{\\RepAuditSkipped}}{{{audits['skipped'] + audits['missing']}}}",
         f"\\newcommand{{\\RepFalseServeRate}}{{{percent(audits['differs'], audited)}}}",
         f"\\newcommand{{\\RepNearPairs}}{{{len(near)}}}",
-        f"\\newcommand{{\\RepNearDiffer}}{{{percent(sum(d for _, d in near), len(near))}}}",
+        f"\\newcommand{{\\RepNearDiffer}}{{{differ_share(near)}}}",
     ]
     lines += older_versions([r for r in older if r["run"]["harness"] == variant and r["run"]["model"] == model])
     rows = []
@@ -297,7 +312,7 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
         *rows,
         "\\bottomrule\\end{tabular}\\end{center}",
     ]
-    curve = [f"{k} & {sum(b <= k for b, _ in near)} & {percent(sum(d for b, d in near if b <= k), sum(b <= k for b, _ in near))} \\\\" for k in THRESHOLDS]
+    curve = [f"{k} & {sum(b <= k for b, _ in near)} & {differ_share([(b, d) for b, d in near if b <= k])} \\\\" for k in THRESHOLDS]
     near_table = [
         "\\begin{center}\\small",
         "\\begin{tabular}{rrr}\\toprule",
