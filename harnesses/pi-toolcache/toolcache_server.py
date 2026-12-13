@@ -25,6 +25,14 @@ as the command is deterministic in the workspace's files, which the system promp
 Audit. Right after answering from the cache, the server runs the call again, unless a file changed meanwhile, and
 compares the output's SHA-256 with the cached one's: a difference is a false serve. The agent never sees the audit.
 
+Commands. A command runs under bash in the workspace with no stdin and in a process group of its own. The server's
+stdin is the client's JSON-RPC stream, so a command reading stdin (cat or grep with no file, a script calling input())
+would otherwise swallow the client's next requests, and a pipeline left running after a timeout would go on swallowing
+them, so that every later call goes unanswered. pi's MCP client (pi-mcp) gives each request 30 s, and the server answers
+one request at a time: a command is stopped, with its whole process group, after TIMEOUT seconds and an audit's rerun
+after AUDIT_TIMEOUT, so a call is answered before the client gives up even when an audit runs just before it. A command
+that was stopped is never answered from the cache, and neither is one that wrote files.
+
 Log. Every call is kept in memory: its tool, its bucket (first, exact, normalized, near), the earlier call it repeats
 or is near to and at how many bits, whether it was answered from the cache, whether its output equals the earlier
 call's, the audit's result, and its sizes and times (no arguments, no outputs). When the client closes the server
@@ -47,7 +55,8 @@ import time
 ROOT = os.getcwd()
 LOG = os.path.join(ROOT, ".toolcache_log.jsonl")
 MAX_OUTPUT = 60_000
-TIMEOUT = 120
+TIMEOUT = 20  # seconds; pi-mcp gives up on a request after 30
+AUDIT_TIMEOUT = 8
 SKIP = {".git", "__pycache__", "node_modules", ".venv"}
 BANDS, BAND_BITS = 21, 3  # LSH over the 64-bit SimHash: any two within BANDS - 1 bits share a band
 NEAR_BITS = 20
@@ -65,9 +74,9 @@ TOOLS = [
         "name": "run",
         "description": (
             "Run a shell command that only reads files or computes (no writes, no network, no clock or randomness) in the "
-            "workspace, and answer its exit code and output. A repeat of an earlier identical command, with no file in "
-            "the workspace changed since, answers [cached] with the earlier call's number: its output is still exact. "
-            "Pass fresh: true to run it again anyway."
+            "workspace, and answer its exit code and output; it gets no stdin and is stopped after 20 s. A repeat of an "
+            "earlier identical command, with no file in the workspace changed since, answers [cached] with the earlier "
+            "call's number: its output is still exact. Pass fresh: true to run it again anyway."
         ),
         "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}, "fresh": {"type": "boolean"}}, "required": ["command"]},
     },
@@ -256,13 +265,13 @@ class Cache:
             self.entries[key] = {"call": number, "epoch": self.epoch, "sha": digest(path), "out": sha(text), "size": len(text)}
         else:
             before = self.epoch
-            text, failed = run_command(str(arguments["command"]))
+            text, failed, stopped = run_command(str(arguments["command"]), TIMEOUT)
             self.observe()  # files the command wrote invalidate every entry that depends on them
-            if self.epoch == before:
+            if self.epoch == before and not stopped:
                 self.entries[key] = {"call": number, "epoch": self.epoch, "out": sha(text), "size": len(text)}
             else:
-                self.entries.pop(key, None)  # a command that writes is never answered from the cache
-                record["wrote"] = True
+                self.entries.pop(key, None)  # a command that writes, or was stopped, is never answered from the cache
+                record["wrote" if self.epoch != before else "stopped"] = True
         out = sha(text)
         self.calls[-1]["out"] = out
         if record["bucket"] != "first":
@@ -289,9 +298,12 @@ class Cache:
         if name == "read":
             text, _ = read_file(os.path.normpath(os.path.join(ROOT, str(arguments["path"]))), *read_span(arguments))
         else:
-            text, _ = run_command(str(arguments["command"]))
+            text, _, stopped = run_command(str(arguments["command"]), AUDIT_TIMEOUT)
             if snapshot() != seen:
                 record["audit_wrote"] = True
+            if stopped:
+                record.update(audit="skipped", audit_stopped=True, audit_seconds=round(time.monotonic() - started, 3))
+                return
         record["audit"] = "same" if sha(text) == entry["out"] else "differs"
         record["audit_seconds"] = round(time.monotonic() - started, 3)
 
@@ -307,16 +319,47 @@ def read_file(path, start, count):
     return (text[:MAX_OUTPUT] + "\n[output cut]" if len(text) > MAX_OUTPUT else text), False
 
 
-def run_command(command):
+RUNNING = None  # the command running now, whose process group is killed if the server is stopped
+
+
+def run_command(command, timeout):
+    """The command's answer, whether it failed, and whether it was stopped: run under bash in the workspace with no stdin,
+    in a process group of its own, which is killed whole after `timeout` seconds."""
+    global RUNNING
+    process = subprocess.Popen(
+        ["bash", "-c", command], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True
+    )
+    RUNNING = process
     try:
-        done = subprocess.run(["bash", "-c", command], cwd=ROOT, capture_output=True, text=True, timeout=TIMEOUT, errors="replace")
+        stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return f"error: timed out after {TIMEOUT} s", True
-    text = f"exit code {done.returncode}\n{done.stdout}{done.stderr}"
-    return (text[:MAX_OUTPUT] + "\n[output cut]" if len(text) > MAX_OUTPUT else text), done.returncode != 0
+        kill_group(process)
+        process.wait()
+        for pipe in (process.stdout, process.stderr):
+            pipe.close()  # unread: a process that left the group may still hold them open
+        return f"error: stopped after {timeout} s", True, True
+    finally:
+        RUNNING = None
+    text = f"exit code {process.returncode}\n{stdout}{stderr}"
+    return (text[:MAX_OUTPUT] + "\n[output cut]" if len(text) > MAX_OUTPUT else text), process.returncode != 0, False
+
+
+def kill_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 CACHE = None
+
+
+def shutdown(*_):
+    """On SIGTERM: kill a running command's process group, write the log and exit."""
+    if RUNNING is not None:
+        kill_group(RUNNING)
+    write_log()
+    sys.exit(0)
 
 
 def write_log(*_):
@@ -336,7 +379,7 @@ def write_log(*_):
 def answer(request):
     method, params = request["method"], request.get("params") or {}
     if method == "initialize":
-        return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "toolcache", "version": "2.0.0"}}, None
+        return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "toolcache", "version": "3.0.0"}}, None
     if method == "ping":
         return {}, None
     if method == "tools/list":
@@ -345,8 +388,8 @@ def answer(request):
         arguments = params.get("arguments") or {}
         try:
             text, failed, then = CACHE.call(params["name"], arguments)
-        except (KeyError, TypeError, ValueError) as error:
-            text, failed, then = f"error: {error}", True, None
+        except Exception as error:  # a bad argument, or anything else: an error answer, never a dead server
+            text, failed, then = f"error: {type(error).__name__}: {error}", True, None
         return {"content": [{"type": "text", "text": text}], "isError": failed}, then
     raise LookupError(method)
 
@@ -354,10 +397,13 @@ def answer(request):
 def main():
     global CACHE
     CACHE = Cache()
-    signal.signal(signal.SIGTERM, lambda *_: (write_log(), sys.exit(0)))
+    signal.signal(signal.SIGTERM, shutdown)
     for line in sys.stdin:
-        request = json.loads(line)
-        if "id" not in request:
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(request, dict) or "id" not in request:
             continue
         then = None
         try:
@@ -367,7 +413,10 @@ def main():
             reply = {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": f"no method {error}"}}
         print(json.dumps(reply), flush=True)
         if then is not None:
-            then()
+            try:
+                then()
+            except Exception:  # the audit only measures: it never stops the server
+                pass
     write_log()
 
 
