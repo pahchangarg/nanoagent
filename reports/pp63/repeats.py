@@ -42,6 +42,9 @@ CACHED = re.compile(r"\[cached\] Unchanged: same result as toolcache call (\d+) 
 WRITES = re.compile(r"(?<![-=<>&\d])>>?\s*(?!/dev/null)[\w./~\"'$]|\b(tee|rm|mv|cp|mkdir|touch|chmod|ln|git)\b|\bsed\s+-i|\b(pip3?|npm|uv)\s+(install|add|sync)\b|write_text\(|open\([^)]*['\"][wax]")
 WORKSPACE = re.compile(r"Current working directory: (\S+)")
 THRESHOLDS = [0, 4, 8, 12, 16, 20]
+# The buckets' colors in the figure: the first three slots of the categorical palette make_numbers.py uses, which
+# pass the colorblind and normal-vision separation checks pairwise on white; the bucket table carries the values.
+BUCKET_COLORS = {"first": "#257de0", "near": "#f47230", "repeat": "#00b894"}
 
 
 def _server():
@@ -173,37 +176,67 @@ def percent(part: float, whole: float) -> str:
 
 
 def analyse(tasks: list[str], model: str, base: str, variant: str, grouped: dict) -> dict:
-    """Per task and harness the per-run summaries; the variant's audits; every near pair's bits and whether it differs."""
+    """Per task and harness the per-run summaries and its near calls' bits and whether each one's output differs from the
+    earlier call's; every near call's of both harnesses; the variant's audits."""
     per: dict[tuple[str, str], list[dict]] = {}
+    near_by: dict[tuple[str, str], list[tuple[int, bool]]] = {}
     near: list[tuple[int, bool]] = []
     audits = {"same": 0, "differs": 0, "skipped": 0, "missing": 0}
     logs = 0
     for task in tasks:
         for harness in (base, variant):
-            per[task, harness] = []
+            per[task, harness], near_by[task, harness] = [], []
             for result in grouped[task, harness, model]:
                 folder = Path(result["_folder"])
                 rows = classify(*calls_of(folder))
                 per[task, harness].append(summary(rows))
-                near += [(r["bits"], r["differs"]) for r in rows if r["bucket"] == "near"]
+                near_by[task, harness] += [(r["bits"], r["differs"]) for r in rows if r["bucket"] == "near"]
                 if harness == variant and (records := log_of(folder)) is not None:
                     logs += 1
                     for record in records:
                         if record.get("served"):
                             audits[record.get("audit", "missing")] = audits.get(record.get("audit", "missing"), 0) + 1
-    return {"per": per, "near": near, "audits": audits, "logs": logs}
+            near += near_by[task, harness]
+    return {"per": per, "near": near, "near_by": near_by, "audits": audits, "logs": logs}
 
 
 def mean_of(summaries: list[dict], key: str) -> float:
     return mean(s[key] for s in summaries) if summaries else 0.0
 
 
+def totals(runs: list[dict], near: list[tuple[int, bool]]) -> dict[str, str]:
+    """Counts over the runs: calls, repeats (exact or normalized), legitimate and reducible ones, answers from the cache,
+    near calls and the share of them whose output differs from the earlier call's."""
+    return {
+        "CallsTotal": f"{sum(s['calls'] for s in runs):,}",
+        "RepeatsTotal": str(sum(s["exact"] + s["normalized"] for s in runs)),
+        "LegitimateTotal": str(sum(s["legitimate"] for s in runs)),
+        "ReducibleTotal": str(sum(s["reducible"] for s in runs)),
+        "ServedTotal": str(sum(s["served"] for s in runs)),
+        "NearTotal": str(len(near)),
+        "NearDiffer": percent(sum(d for _, d in near), len(near)),
+    }
+
+
 def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, older: list[dict] = ()) -> None:
+    """repeats.tex: for the base (\\RepBase...) and the variant (\\RepCache...) over all tasks the per-run means and the
+    totals, and per task the same (e.g. \\RepCacheMeetingSlotFinderNear); the audit, the near pairs and the earlier
+    versions; the bucket table and the near-repeat table. Then repeats_plot.pdf."""
     found = analyse(tasks, model, base, variant, grouped)
     per, near, audits = found["per"], found["near"], found["audits"]
     every = {harness: [s for task in tasks for s in per[task, harness]] for harness in (base, variant)}
     lines = []
     for harness, name in ((base, "Base"), (variant, "Cache")):
+        for task in tasks:
+            runs = per[task, harness]
+            values = {
+                "Calls": f"{mean_of(runs, 'calls'):.1f}",
+                "Near": f"{mean_of(runs, 'near'):.2f}",
+                "NativeShare": percent(sum(s["native"] for s in runs), sum(s["calls"] for s in runs)),
+                **totals(runs, found["near_by"][task, harness]),
+            }
+            lines += [f"\\newcommand{{\\{macro('Rep', name, task, key)}}}{{{value}}}" for key, value in values.items()]
+        lines += [f"\\newcommand{{\\{macro('Rep', name, key)}}}{{{value}}}" for key, value in totals(every[harness], [n for task in tasks for n in found["near_by"][task, harness]]).items()]
         runs = every[harness]
         values = {
             "Runs": len(runs),
@@ -216,7 +249,6 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
             "Legitimate": f"{mean_of(runs, 'legitimate'):.2f}",
             "Executed": f"{mean_of(runs, 'executed'):.2f}",
             "Served": f"{mean_of(runs, 'served'):.2f}",
-            "ServedTotal": sum(s["served"] for s in runs),
             "ExecutedChars": f"{mean_of(runs, 'executed_chars'):,.0f}",
             "NativeShare": percent(sum(s["native"] for s in runs), sum(s["calls"] for s in runs)),
             "HitRate": percent(sum(s["served"] for s in runs), sum(s["calls"] - s["native"] for s in runs)),
@@ -291,19 +323,32 @@ def older_versions(old: list[dict]) -> list[str]:
 
 
 def plot(tasks: list[str], base: str, variant: str, per: dict) -> None:
-    """Reducible repeats per run by task: executed by the base, executed and served by the variant."""
+    """Tool calls per run by task, split into first calls, near repeats and exact or normalized repeats: one panel per
+    harness, on one scale, each bar labeled with its total. A cache can only answer the last part."""
     import matplotlib.pyplot as plt
 
-    fig, ax = plt.subplots(figsize=(7, 3))
-    xs = range(len(tasks))
-    base_executed = [mean_of(per[t, base], "executed") for t in tasks]
-    cache_executed = [mean_of(per[t, variant], "executed") for t in tasks]
-    cache_served = [mean_of(per[t, variant], "served") for t in tasks]
-    ax.bar([x - 0.2 for x in xs], base_executed, 0.4, label=f"{base}: executed")
-    ax.bar([x + 0.2 for x in xs], cache_executed, 0.4, label=f"{variant}: executed")
-    ax.bar([x + 0.2 for x in xs], cache_served, 0.4, bottom=cache_executed, label=f"{variant}: served [cached]", hatch="//", fill=False)
-    ax.set_ylabel("Reducible repeats per run")
-    ax.set_xticks(list(xs), tasks, rotation=15, ha="right", fontsize=8)
-    ax.legend(fontsize=7, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False)
-    fig.tight_layout()
+    fig, panels = plt.subplots(1, 2, figsize=(7, 2.6), sharex=True, sharey=True)
+    ys = list(range(len(tasks)))[::-1]
+    parts = [("first", "first call", ("first",)), ("near", "near repeat", ("near",)), ("repeat", "exact or normalized repeat", ("exact", "normalized"))]
+    highest = max(mean_of(per[t, h], "calls") for t in tasks for h in (base, variant))
+    for axis, harness in zip(panels, (base, variant)):
+        left = [0.0] * len(tasks)
+        for part, label, keys in parts:
+            widths = [sum(mean_of(per[t, harness], key) for key in keys) for t in tasks]
+            axis.barh(ys, widths, 0.6, left=left, color=BUCKET_COLORS[part], edgecolor="white", linewidth=1, label=label)
+            left = [a + b for a, b in zip(left, widths)]
+        for y, total in zip(ys, left):
+            axis.text(total + 0.08 * highest / 6, y, f"{total:.1f}", va="center", fontsize=7, color="#333333")
+        axis.set_title(harness, fontsize=9, family="monospace")
+        axis.tick_params(axis="y", length=0)
+        axis.set_xlim(0, highest * 1.15)
+        axis.set_xlabel("Tool calls per run", fontsize=8)
+        axis.tick_params(axis="x", labelsize=7)
+        axis.spines[["top", "right"]].set_visible(False)
+        axis.grid(axis="x", color="#e6e6e6", linewidth=0.6)
+        axis.set_axisbelow(True)
+    panels[0].set_yticks(ys, tasks, fontsize=8)  # the panels share the y axis: the right one shows no labels
+    panels[1].tick_params(axis="y", labelleft=False)
+    panels[0].legend(fontsize=7, ncol=3, loc="lower left", bbox_to_anchor=(0.0, 1.12), frameon=False)
+    fig.tight_layout(w_pad=1.0)
     fig.savefig(HERE / "repeats_plot.pdf", bbox_inches="tight")

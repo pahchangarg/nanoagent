@@ -33,6 +33,10 @@ import plugins  # noqa: E402
 import repeats  # noqa: E402
 
 DIGITS = "Zero One Two Three Four Five Six Seven Eight Nine".split()
+# Categorical colors in a fixed order, one per harness as listed (adjacent pairs pass the colorblind and
+# normal-vision separation checks on white); the tables carry every value the figures show.
+PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+NO_ANSWER = re.compile(r"no <answer>")
 
 
 @dataclass
@@ -103,12 +107,14 @@ def why(result: dict) -> str:
 
 
 def stats(results: list[dict]) -> dict[str, float]:
-    """Runs, runs right, mean tokens, seconds (in all and in tools), model calls and tool calls per run, and total cost."""
+    """Runs, runs right, mean tokens (input, of it cached and not, output), seconds (in all and in tools), model calls and
+    tool calls per run, and total cost."""
     tokens = [r["efficiency"]["tokens"] for r in results]
     return {
         "runs": len(results),
         "right": sum(map(right, results)),
         "cached": mean(t["cached_input"] for t in tokens),
+        "uncached": mean(t["input"] - t["cached_input"] for t in tokens),
         "input": mean(t["input"] for t in tokens),
         "output": mean(t["output"] for t in tokens),
         "seconds": mean(r["efficiency"]["seconds"]["total"] for r in results),
@@ -119,6 +125,44 @@ def stats(results: list[dict]) -> dict[str, float]:
     }
 
 
+def change(before: float, after: float) -> str:
+    """The change from before to after, in whole percent with its sign (0 without one)."""
+    if not before:
+        return "--"
+    value = round(100 * (after - before) / before)
+    return f"{value:+d}" if value else "0"
+
+
+def values_of(s: dict[str, float]) -> dict[str, str]:
+    """A stats dict's macros' values, as the report prints them."""
+    return {
+        "Runs": str(s["runs"]),
+        "Right": str(s["right"]),
+        "Accuracy": f"{100 * s['right'] / s['runs']:.0f}",
+        "Input": f"{s['input']:,.0f}",
+        "Cached": f"{s['cached']:,.0f}",
+        "Uncached": f"{s['uncached']:,.0f}",
+        "CachedShare": f"{100 * s['cached'] / s['input']:.0f}" if s["input"] else "--",
+        "Output": f"{s['output']:,.0f}",
+        "Seconds": f"{s['seconds']:.1f}",
+        "Cost": f"{s['cost']:.2f}",
+        "CostPerRun": f"{s['cost'] / s['runs']:.4f}",
+        "Calls": f"{s['calls']:.1f}",
+        "ModelCalls": f"{s['model_calls']:.1f}",
+        "InputPerCall": f"{s['input'] / s['model_calls']:,.0f}" if s["model_calls"] else "--",
+        "ToolShare": f"{100 * s['tool_seconds'] / s['seconds']:.0f}" if s["seconds"] else "--",
+    }
+
+
+def compared(name: str, before: dict[str, float], after: dict[str, float]) -> list[str]:
+    """\\Compare<name><Key>Change: the variant's change from the base, in percent, for each measure the report compares."""
+    keys = {"Input": "input", "Cached": "cached", "Uncached": "uncached", "Output": "output", "Seconds": "seconds", "Calls": "calls", "ModelCalls": "model_calls"}
+    found = {key: change(before[field], after[field]) for key, field in keys.items()}
+    found["InputPerCall"] = change(before["input"] / before["model_calls"], after["input"] / after["model_calls"]) if before["model_calls"] and after["model_calls"] else "--"
+    found["CostPerRun"] = change(before["cost"] / before["runs"], after["cost"] / after["runs"])
+    return [f"\\newcommand{{\\{macro('Compare', name)}{key}Change}}{{{value}}}" for key, value in found.items()]
+
+
 def listed(names: list[str]) -> str:
     """A sweep's list argument, for \\texttt, breakable after each comma."""
     return ",\\allowbreak ".join(tex(name) for name in names)
@@ -126,32 +170,40 @@ def listed(names: list[str]) -> str:
 
 def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> str:
     """For each harness and model over all the tasks, e.g. \\CodexDeepseekVFourOneFlashOneZeroOneSevenAccuracy, its
-    stats, and per task its mean tool calls per run (e.g. ...OneSevenMeetingSlotFinderCalls, the course's difficulty
-    measure on codex); then \\TotalRuns and \\TotalCost of every run counted, and the sweeps that made the runs:
+    stats (values_of), and per task its mean tool calls per run (e.g. ...OneSevenMeetingSlotFinderCalls, the course's
+    difficulty measure on codex), and for the base and the variant on the first model all its stats per task (e.g.
+    ...OneSevenMeetingSlotFinderInput); the variant's change from the base over all tasks and per task
+    (\\CompareInputChange, \\CompareMeetingSlotFinderInputChange: compared); per model, over the reference harnesses,
+    the runs, the failed runs and those whose final reply had no answer block (e.g. \\GeminiThreeOneFlashLiteFailures,
+    ...NoAnswer); then \\TotalRuns and \\TotalCost of every run counted, and the sweeps that made the runs:
     \\SweepTaskZero (the reference harnesses on every model) and \\SweepCompare (the base and the variant on the first
     model, with \\CompareRepeats, the fewest runs any case has on either); and \\ModelNames, the models listed."""
     lines = []
+    first = config.models[0]
     for harness in config.harnesses:
         for model in models_of(config, harness):
             s = stats([r for task in config.tasks for r in grouped[task, harness, model]])
-            values = {
-                "Runs": s["runs"],
-                "Right": s["right"],
-                "Accuracy": f"{100 * s['right'] / s['runs']:.0f}",
-                "Input": f"{s['input']:,.0f}",
-                "Output": f"{s['output']:,.0f}",
-                "Seconds": f"{s['seconds']:.1f}",
-                "Cost": f"{s['cost']:.2f}",
-                "Calls": f"{s['calls']:.1f}",
-                "ModelCalls": f"{s['model_calls']:.1f}",
-                "InputPerCall": f"{s['input'] / s['model_calls']:,.0f}" if s["model_calls"] else "--",
-                "ToolShare": f"{100 * s['tool_seconds'] / s['seconds']:.0f}" if s["seconds"] else "--",
-            }
-            lines += [f"\\newcommand{{\\{macro(harness, short(model))}{key}}}{{{value}}}" for key, value in values.items()]
-            lines += [f"\\newcommand{{\\{macro(harness, short(model), task)}Calls}}{{{stats(grouped[task, harness, model])['calls']:.1f}}}" for task in config.tasks]
+            lines += [f"\\newcommand{{\\{macro(harness, short(model))}{key}}}{{{value}}}" for key, value in values_of(s).items()]
+            for task in config.tasks:
+                t = stats(grouped[task, harness, model])
+                chosen = values_of(t) if model == first and harness in (config.base, config.variant) else {"Calls": values_of(t)["Calls"]}
+                lines += [f"\\newcommand{{\\{macro(harness, short(model), task)}{key}}}{{{value}}}" for key, value in chosen.items()]
+    base_runs = {task: stats(grouped[task, config.base, first]) for task in config.tasks}
+    variant_runs = {task: stats(grouped[task, config.variant, first]) for task in config.tasks}
+    lines += compared("", stats([r for task in config.tasks for r in grouped[task, config.base, first]]), stats([r for task in config.tasks for r in grouped[task, config.variant, first]]))
+    for task in config.tasks:
+        lines += compared(task, base_runs[task], variant_runs[task])
+    references = [harness for harness in config.harnesses if harness != config.variant]
+    for model in config.models:
+        made = [r for task in config.tasks for harness in references for r in grouped[task, harness, model]]
+        failed = [r for r in made if not right(r)]
+        lines += [
+            f"\\newcommand{{\\{macro(short(model))}Runs}}{{{len(made)}}}",
+            f"\\newcommand{{\\{macro(short(model))}Failures}}{{{len(failed)}}}",
+            f"\\newcommand{{\\{macro(short(model))}NoAnswer}}{{{sum(NO_ANSWER.search(why(r)) is not None for r in failed)}}}",
+        ]
     every = [r for made in grouped.values() for r in made]
     lines += [f"\\newcommand{{\\TotalRuns}}{{{len(every)}}}", f"\\newcommand{{\\TotalCost}}{{{sum(r['efficiency']['cost_usd'] for r in every):.2f}}}"]
-    references = [harness for harness in config.harnesses if harness != config.variant]
     per_case: dict[tuple[str, str, str], int] = {}
     for task in config.tasks:
         for harness in (config.base, config.variant):
@@ -248,8 +300,13 @@ def figure(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]
     for i, harness in enumerate(config.harnesses):
         xs = [t + (i - (len(config.harnesses) - 1) / 2) * width for t in range(len(config.tasks))]
         s = [stats(grouped[task, harness, model]) for task in config.tasks]
-        top.bar(xs, [100 * x["right"] / x["runs"] for x in s], width, label=harness)
-        bottom.bar(xs, [x["input"] for x in s], width)
+        color = PALETTE[i % len(PALETTE)]
+        top.bar(xs, [100 * x["right"] / x["runs"] for x in s], width, label=harness, color=color, edgecolor="white", linewidth=0.8)
+        bottom.bar(xs, [x["input"] for x in s], width, color=color, edgecolor="white", linewidth=0.8)
+    for axis in (top, bottom):
+        axis.spines[["top", "right"]].set_visible(False)
+        axis.grid(axis="y", color="#e6e6e6", linewidth=0.6)
+        axis.set_axisbelow(True)
     top.set_ylim(0, 125)
     top.set_yticks(range(0, 101, 20))
     top.set_ylabel("Runs right (%)")
